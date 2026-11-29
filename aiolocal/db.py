@@ -14,7 +14,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Iterator
 
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 7
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS conversations (
@@ -341,6 +341,17 @@ CREATE TRIGGER IF NOT EXISTS trg_sum_au AFTER UPDATE OF title, body ON summaries
   DELETE FROM summaries_fts WHERE summary_id = old.id;
   INSERT INTO summaries_fts(summary_id, title, body) VALUES (new.id, new.title, new.body);
 END;
+
+-- Per-conversation tool permission checklist. A group is on, soft-off (the tool
+-- stays in the catalog but refuses with a readable message) or hard-off (deny
+-- rule, so the tool leaves the catalog). Absent rows mean "on".
+CREATE TABLE IF NOT EXISTS conversation_tools (
+  conversation_id TEXT NOT NULL,
+  group_name      TEXT NOT NULL,
+  state           TEXT NOT NULL DEFAULT 'on',  -- on | soft_off | hard_off
+  updated_at      INTEGER NOT NULL,
+  PRIMARY KEY (conversation_id, group_name)
+);
 """
 
 

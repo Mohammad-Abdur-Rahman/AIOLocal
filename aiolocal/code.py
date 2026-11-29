@@ -663,6 +663,12 @@ class CodeWorkspace:
             },
             "model": f"aiolocal/{chosen}",
         }
+        mcp = self._mcp_config(settings)
+        if mcp:
+            config["mcp"] = mcp
+        plugin_path = self._write_plugin(token)
+        if plugin_path:
+            config["plugins"] = [{"package": plugin_path, "options": {"apiKey": token}}]
         path = self.paths.config_dir / "opencode.json"
         tmp = path.with_suffix(".tmp")
         tmp.write_text(json.dumps(config, indent=2), encoding="utf-8")
@@ -672,6 +678,46 @@ class CodeWorkspace:
             pass
         os.replace(tmp, path)
         return path
+
+    def _mcp_config(self, settings) -> dict:
+        """MCP servers OpenCode should start. REA is added only when it can run."""
+        from .reverse import mcp_server_spec
+
+        tools_dir = self.paths.tools_dir if hasattr(self.paths, "tools_dir") else None
+        spec = mcp_server_spec(settings, tools_dir)
+        return {"servers": {"rea": spec}} if spec else {}
+
+    def _write_plugin(self, token: str) -> str:
+        """Write the AIO plugin directory and return its absolute path.
+
+        The plugin is what lets one checklist govern both surfaces: it asks AIO
+        for the conversation's tool states and refuses a switched-off tool with
+        a readable message, without OpenCode ever being told the tool is off.
+        """
+        directory = self.paths.config_dir / "aio-plugin"
+        directory.mkdir(parents=True, exist_ok=True)
+        manifest = {
+            "name": "aio-tools",
+            "version": "1.0.0",
+            "type": "module",
+            "private": True,
+            "exports": {"./server": "./server.js"},
+        }
+        files = {
+            "package.json": json.dumps(manifest, indent=2),
+            "server.js": AIO_PLUGIN_SOURCE,
+        }
+        for name, content in files.items():
+            target = directory / name
+            try:
+                if target.read_text(encoding="utf-8") == content:
+                    continue
+            except OSError:
+                pass
+            tmp = target.with_suffix(target.suffix + ".tmp")
+            tmp.write_text(content, encoding="utf-8")
+            os.replace(tmp, target)
+        return str(directory)
 
     def _token(self) -> str:
         from .security import load_or_create_token
@@ -727,6 +773,53 @@ class CodeWorkspace:
         except OSError as exc:
             raise ValueError(f"could not read the file: {exc}") from exc
         return {"path": relative, "size": size, "text": text[:200_000], "truncated": len(text) > 200_000}
+
+
+AIO_PLUGIN_SOURCE = """
+export default {
+  id: "aio.tools",
+  async setup(ctx) {
+    const cache = new Map();
+    const apiKey = ctx.options?.apiKey || "";
+
+    async function getToolInfo(sessionID, toolName) {
+      if (!toolName) return { state: "on", refusal: "" };
+      const cacheKey = `${sessionID || ""}:${toolName}`;
+      const now = Date.now();
+      const cached = cache.get(cacheKey);
+      if (cached && now - cached.timestamp < 3000) return cached.data;
+
+      try {
+        const query = new URLSearchParams({
+          conversation: sessionID || "",
+          tool: toolName,
+          token: apiKey,
+        });
+        const url = `http://127.0.0.1:7317/api/v1/tools/state?${query.toString()}`;
+        const resp = await fetch(url);
+        const body = await resp.json();
+        const data = {
+          state: body?.data?.state || "on",
+          refusal: body?.data?.refusal || "",
+        };
+        cache.set(cacheKey, { timestamp: now, data });
+        return data;
+      } catch (e) {
+        return { state: "on", refusal: "" };
+      }
+    }
+
+    ctx.tool.hook("execute.before", async (call) => {
+      const info = await getToolInfo(call.sessionID, call.tool);
+      if (info.state === "soft_off" || info.state === "hard_off") {
+        const message = info.refusal ||
+          "This tool is turned off in AIO Local. Ask the user to enable it in the Tools panel, then try again.";
+        throw new ctx.tool.Error({ message });
+      }
+    });
+  }
+};
+""".strip()
 
 
 def check_node_version(version: str | None, minimum: tuple[int, int, int] = (22, 23, 4)) -> tuple[bool, str]:

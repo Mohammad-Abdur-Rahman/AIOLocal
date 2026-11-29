@@ -269,6 +269,110 @@ class MCPClient:
         }
 
 
+def portable_node(tools_dir) -> Path | None:
+    """Return the app's own node.exe, never a system install."""
+    if tools_dir is None:
+        return None
+    node_root = Path(tools_dir) / "node"
+    candidates = [node_root / "node.exe"]
+    try:
+        candidates += sorted(node_root.glob("node-*/node.exe"))
+    except OSError:
+        pass
+    for candidate in candidates:
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def npx_prefix(tools_dir) -> list[str]:
+    """Build a command that runs npx without touching a system Node.
+
+    The portable Node archive includes ``npx-cli.js``; running it through the
+    portable ``node.exe`` avoids the usual Windows ``.cmd``/shell quoting trap.
+    A system npx is only a last-resort fallback.
+    """
+    node = portable_node(tools_dir)
+    if node:
+        for cli in (
+            node.parent / "node_modules" / "npm" / "bin" / "npx-cli.js",
+            node.parent / "node_modules" / "npm" / "bin" / "npm-cli.js",
+        ):
+            if cli.is_file():
+                return [str(node), str(cli)]
+    npx = shutil.which("npx") or shutil.which("npx.cmd")
+    if not npx and node:
+        for name in ("npx.cmd", "npx.bat", "npx"):
+            candidate = node.parent / name
+            if candidate.is_file():
+                npx = str(candidate)
+                break
+    if not npx:
+        raise MCPError(
+            "Node.js/npx was not found. Open Setup and install the portable Node.js "
+            "(REA needs 22.23.4+, 24.22.1+ or 26.12.1+)."
+        )
+    if os.name == "nt" and npx.lower().endswith((".cmd", ".bat")):
+        comspec = os.environ.get("COMSPEC") or "cmd.exe"
+        return [comspec, "/d", "/s", "/c", npx]
+    return [npx]
+
+
+def rea_command(settings, tools_dir) -> tuple[list[str], str]:
+    """The command that starts REA's MCP server, and a printable version."""
+    custom = (settings.rea_command or "").strip()
+    if custom:
+        parts = shlex.split(custom, posix=os.name != "nt")
+        return [p.strip('"') for p in parts], custom
+    target = "rea-agents"
+    if settings.rea_version.strip():
+        version = settings.rea_version.strip()
+        if not re.fullmatch(r"[0-9][0-9A-Za-z.\-+]{0,30}", version):
+            raise MCPError("the REA version looks invalid")
+        target = f"rea-agents@{version}"
+    prefix = npx_prefix(tools_dir)
+    return [*prefix, "-y", target, "mcp"], f"npx -y {target} mcp"
+
+
+def rea_environment(settings, families: list[str] | None = None) -> dict[str, str]:
+    """Environment REA needs: where Ghidra lives, and which tool families to load."""
+    env: dict[str, str] = {}
+    ghidra = (settings.ghidra_path or "").strip().strip('"')
+    if ghidra:
+        env["GHIDRA_INSTALL_DIR"] = ghidra
+        env["GHIDRA_HOME"] = ghidra
+    chosen = [str(name).strip() for name in (families or []) if str(name).strip()]
+    if not chosen:
+        chosen = [
+            str(name).strip()
+            for name in (getattr(settings, "rea_tool_families", "") or "").split(",")
+            if str(name).strip()
+        ]
+    if chosen:
+        env["REA_MCP_TOOL_FAMILIES"] = ",".join(chosen)
+    return env
+
+
+def mcp_server_spec(settings, tools_dir, families: list[str] | None = None) -> dict | None:
+    """OpenCode's ``mcp.servers.rea`` entry, or ``None`` when REA cannot start.
+
+    Returning ``None`` matters: writing a server OpenCode cannot spawn would
+    leave a red MCP status in its UI for a feature the user never installed.
+    """
+    try:
+        command, _ = rea_command(settings, tools_dir)
+    except MCPError:
+        return None
+    if not command:
+        return None
+    return {
+        "type": "local",
+        "command": command,
+        "environment": rea_environment(settings, families),
+        "enabled": True,
+    }
+
+
 class ReverseEngineering:
     """Lifecycle + policy wrapper around :class:`MCPClient`."""
 
@@ -282,19 +386,7 @@ class ReverseEngineering:
 
     def _portable_node(self) -> Path | None:
         """Return the app's own node.exe, never a system install."""
-        root = getattr(self.paths, "tools_dir", None)
-        if root is None:
-            return None
-        node_root = Path(root) / "node"
-        candidates = [node_root / "node.exe"]
-        try:
-            candidates += sorted(node_root.glob("node-*/node.exe"))
-        except OSError:
-            pass
-        for candidate in candidates:
-            if candidate.is_file():
-                return candidate
-        return None
+        return portable_node(getattr(self.paths, "tools_dir", None))
 
     def _node_executable(self) -> str | None:
         portable = self._portable_node()
@@ -303,60 +395,13 @@ class ReverseEngineering:
         return shutil.which("node") or shutil.which("node.exe")
 
     def _npx_prefix(self) -> list[str]:
-        """Build a command that runs npx without touching a system Node.
-
-        The portable Node archive includes ``npx-cli.js``; running it through the
-        portable ``node.exe`` avoids the usual Windows ``.cmd``/shell quoting trap.
-        A system npx is only a last-resort fallback.
-        """
-        node = self._portable_node()
-        if node:
-            for cli in (
-                node.parent / "node_modules" / "npm" / "bin" / "npx-cli.js",
-                node.parent / "node_modules" / "npm" / "bin" / "npm-cli.js",
-            ):
-                if cli.is_file():
-                    return [str(node), str(cli)]
-        npx = shutil.which("npx") or shutil.which("npx.cmd")
-        if not npx and node:
-            for name in ("npx.cmd", "npx.bat", "npx"):
-                candidate = node.parent / name
-                if candidate.is_file():
-                    npx = str(candidate)
-                    break
-        if not npx:
-            raise MCPError(
-                "Node.js/npx was not found. Open Setup and install the portable Node.js "
-                "(REA needs 22.23.4+, 24.22.1+ or 26.12.1+)."
-            )
-        if os.name == "nt" and npx.lower().endswith((".cmd", ".bat")):
-            comspec = os.environ.get("COMSPEC") or "cmd.exe"
-            return [comspec, "/d", "/s", "/c", npx]
-        return [npx]
+        return npx_prefix(getattr(self.paths, "tools_dir", None))
 
     def _command(self) -> tuple[list[str], str]:
-        settings = self.settings_store.load()
-        custom = (settings.rea_command or "").strip()
-        if custom:
-            parts = shlex.split(custom, posix=os.name != "nt")
-            return [p.strip('"') for p in parts], custom
-        target = "rea-agents"
-        if settings.rea_version.strip():
-            version = settings.rea_version.strip()
-            if not re.fullmatch(r"[0-9][0-9A-Za-z.\-+]{0,30}", version):
-                raise MCPError("the REA version looks invalid")
-            target = f"rea-agents@{version}"
-        prefix = self._npx_prefix()
-        return [*prefix, "-y", target, "mcp"], f"npx -y {target} mcp"
+        return rea_command(self.settings_store.load(), getattr(self.paths, "tools_dir", None))
 
     def _env(self) -> dict:
-        settings = self.settings_store.load()
-        env = {}
-        ghidra = (settings.ghidra_path or "").strip().strip('"')
-        if ghidra:
-            env["GHIDRA_INSTALL_DIR"] = ghidra
-            env["GHIDRA_HOME"] = ghidra
-        return env
+        return rea_environment(self.settings_store.load())
 
     def status(self) -> dict:
         settings = self.settings_store.load()

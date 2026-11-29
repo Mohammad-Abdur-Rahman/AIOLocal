@@ -19,6 +19,7 @@ from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 
 from . import __version__
+from . import tools
 from .context import AppContext
 from .db import now_ms
 from .errors import safe_failure
@@ -26,7 +27,6 @@ from .llm import validate_base_url
 from .memory import store, tree
 from .memory.retrieve import retrieve
 from .security import valid_id
-
 router = APIRouter(prefix="/api/v1")
 
 
@@ -1311,6 +1311,43 @@ async def code_read_file(request: Request, path: str = ""):
             "That file cannot be read. Check that it is inside the workspace and is a text file.",
             "read_error",
         )
+
+
+# ------------------------------------------------------------------------- tools
+@router.get("/tools/state")
+async def tools_state(request: Request, conversation: str = "", tool: str = ""):
+    """The checklist for one conversation, plus each tool's effective state."""
+    ctx: AppContext = request.app.state.ctx
+    conversation = conversation.strip()
+    if conversation and not valid_id(conversation):
+        return _err(400, "invalid conversation id", "invalid_id")
+    data = tools.snapshot(ctx.db, conversation)
+    if tool:
+        # Resolving a specific tool name through patterns.
+        data["tool"] = tool
+        data["state"] = tools.state_for(ctx.db, conversation, tool)
+        data["refusal"] = tools.refusal(tool) if data["state"] != tools.ON else ""
+    return {"data": data}
+
+
+@router.post("/tools/state")
+async def tools_set_state(request: Request):
+    """Store one group's decision. ``on`` removes the row, so defaults apply."""
+    ctx: AppContext = request.app.state.ctx
+    try:
+        body = await request.json()
+    except Exception:
+        return _err(400, "body must be JSON", "invalid_json")
+    body = body if isinstance(body, dict) else {}
+    conversation = str(body.get("conversation") or "").strip()
+    group = str(body.get("group") or "").strip().lower()
+    if not valid_id(conversation):
+        return _err(400, "invalid conversation id", "invalid_id")
+    try:
+        tools.set_state(ctx.db, conversation, group, body.get("state"))
+    except tools.ToolsError as exc:
+        return _err(400, str(exc), "invalid_state")
+    return {"ok": True, "data": tools.snapshot(ctx.db, conversation)}
 
 
 # ------------------------------------------------------------------------- reverse engineering

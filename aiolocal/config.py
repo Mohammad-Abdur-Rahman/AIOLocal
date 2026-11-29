@@ -144,6 +144,8 @@ class Settings:
     # Reverse engineering (REA over MCP stdio)
     rea_command: str = ""
     rea_version: str = ""
+    # Comma-separated REA tool families to load (empty: every family REA ships).
+    rea_tool_families: str = ""
     ghidra_path: str = ""
     # GIMP dock
     gimp_path: str = ""

@@ -16,6 +16,7 @@ from aiolocal.extract import (
     Line,
     PageLayout,
     PageResult,
+    _mineru_from_zip,
     blocks_for,
     furniture,
     is_furniture,
@@ -23,6 +24,7 @@ from aiolocal.extract import (
     needs_vision,
     parse_docling_json,
     parse_mineru_content_list,
+    parse_mineru_middle_json,
     read_page,
     render_markdown,
 )
@@ -276,6 +278,179 @@ def test_parse_mineru_content_list():
     assert results[1].source == "mineru"
     assert results[1].blocks[0]["kind"] == "heading"
     assert results[2].blocks[0]["kind"] == "text"
+
+
+# ---------------------------------------------------------- MinerU middle JSON
+_MIDDLE_JSON = {
+    "metadata": {"file_suffix": "pdf"},
+    "pages": [
+        {
+            "page_idx": 0,
+            "blocks": [
+                {
+                    "type": "header",
+                    "index": 0,
+                    "bbox": [0.4, 0.05, 0.6, 0.08],
+                    "content": [{"type": "text", "content": "Running header"}],
+                },
+                {
+                    "type": "paragraph_title",
+                    "index": 1,
+                    "bbox": [0.1, 0.1, 0.9, 0.14],
+                    "level": 2,
+                    "content": [{"type": "text", "content": "Section A"}],
+                },
+                {
+                    "type": "text",
+                    "index": 2,
+                    "bbox": [0.1, 0.16, 0.9, 0.3],
+                    "content": [
+                        {"type": "text", "content": "Solve "},
+                        {"type": "equation_inline", "content": "x^2 + 3x"},
+                        {"type": "text", "content": " for x."},
+                    ],
+                },
+                {
+                    "type": "table",
+                    "index": 3,
+                    "bbox": [0.1, 0.32, 0.5, 0.5],
+                    "content": [
+                        {
+                            "type": "table_caption",
+                            "content": [{"type": "text", "content": "Table 1"}],
+                        },
+                        {
+                            "type": "table_body",
+                            "content": "<table><tr><td>A</td><td>1</td></tr>"
+                            "<tr><td>B</td><td>2</td></tr></table>",
+                        },
+                    ],
+                },
+                {
+                    "type": "image",
+                    "index": 4,
+                    "bbox": [0.55, 0.32, 0.9, 0.6],
+                    "content": [
+                        {
+                            "type": "image_caption",
+                            "content": [{"type": "text", "content": "Figure 2: a parabola"}],
+                        },
+                        {"type": "image_body", "content": "", "image_path": "images/fig2.jpg"},
+                    ],
+                },
+                {
+                    "type": "equation",
+                    "index": 5,
+                    "bbox": [0.1, 0.62, 0.4, 0.7],
+                    "content": "E = mc^2",
+                },
+                {
+                    "type": "list",
+                    "index": 6,
+                    "bbox": [0.1, 0.72, 0.9, 0.9],
+                    "content": [
+                        {
+                            "type": "text",
+                            "content": [{"type": "text", "content": "first"}],
+                        },
+                        {
+                            "type": "list",
+                            "content": [
+                                {
+                                    "type": "text",
+                                    "content": [{"type": "text", "content": "nested"}],
+                                }
+                            ],
+                        },
+                    ],
+                },
+            ],
+        },
+        {"page_idx": 1, "blocks": []},
+        {"page_idx": -1, "blocks": []},
+    ],
+}
+
+
+def test_parse_mineru_middle_json_blocks():
+    results = parse_mineru_middle_json(_MIDDLE_JSON)
+    assert results is not None
+    assert set(results) == {1}
+    page = results[1]
+    assert page.source == "mineru"
+    kinds = [b["kind"] for b in page.blocks]
+    # A running header is page furniture, not body content.
+    assert kinds == ["heading", "text", "table", "figure", "equation", "text"]
+    assert page.blocks[0]["text"] == "Section A"
+    assert page.blocks[0]["level"] == 2
+    # Inline equations survive as text inside the paragraph.
+    assert page.blocks[1]["text"] == "Solve x^2 + 3x for x."
+    assert page.blocks[2]["rows"] == [["A", "1"], ["B", "2"]]
+    assert page.blocks[2]["caption"] == "Table 1"
+    figure = page.blocks[3]
+    assert figure["caption"] == "Figure 2: a parabola"
+    assert figure["image_path"] == "images/fig2.jpg"
+    # Area comes from the normalised bbox.
+    assert figure["area"] == pytest.approx((0.9 - 0.55) * (0.6 - 0.32), abs=1e-4)
+    assert page.blocks[4]["text"] == "E = mc^2"
+    assert page.blocks[5]["text"] == "- first\n  - nested"
+    # bbox is preserved for the block merge.
+    assert page.blocks[1]["bbox"] == [0.1, 0.16, 0.9, 0.3]
+
+
+def test_parse_mineru_middle_json_rejects_other_shapes():
+    assert parse_mineru_middle_json(None) is None
+    assert parse_mineru_middle_json([]) is None
+    assert parse_mineru_middle_json({"pages": []}) is None
+    assert parse_mineru_middle_json({"pages": [{"page_idx": 0, "blocks": []}]}) is None
+
+
+def test_mineru_from_zip_prefers_middle_json(tmp_path: Path):
+    import json
+    import zipfile
+
+    archive = tmp_path / "result.zip"
+    with zipfile.ZipFile(archive, "w") as bundle:
+        bundle.writestr(
+            "content_list.json",
+            json.dumps([{"page_idx": 0, "type": "text", "text": "legacy"}]),
+        )
+        bundle.writestr("middle_json.json", json.dumps(_MIDDLE_JSON))
+        bundle.writestr("markdown.md", "# ignored")
+    results = _mineru_from_zip(archive)
+    assert results is not None
+    assert results[1].source == "mineru"
+    assert any(b["kind"] == "table" for b in results[1].blocks)
+
+
+def test_mineru_from_zip_falls_back_to_content_list(tmp_path: Path):
+    import json
+    import zipfile
+
+    archive = tmp_path / "result.zip"
+    with zipfile.ZipFile(archive, "w") as bundle:
+        bundle.writestr(
+            "content_list.json",
+            json.dumps([{"page_idx": 0, "type": "text", "text": "legacy page"}]),
+        )
+    results = _mineru_from_zip(archive)
+    assert results is not None
+    assert results[1].blocks[0]["text"] == "legacy page"
+
+
+def test_mineru_from_zip_rejects_a_corrupt_archive(tmp_path: Path):
+    archive = tmp_path / "result.zip"
+    archive.write_bytes(b"not a zip")
+    assert _mineru_from_zip(archive) is None
+
+
+def test_parse_mineru_content_list_reads_text_level_as_heading():
+    results = parse_mineru_content_list(
+        [{"page_idx": 0, "type": "text", "text": "Chapter 1", "text_level": 1}]
+    )
+    assert results is not None
+    assert results[1].blocks[0]["kind"] == "heading"
+    assert results[1].blocks[0]["level"] == 1
 
 
 def test_merge_pages_prefers_external_when_richer():

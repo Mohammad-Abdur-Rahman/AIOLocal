@@ -35,6 +35,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import zipfile
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -817,15 +818,31 @@ def parse_mineru_content_list(data) -> dict[int, PageResult] | None:
         if kind in ("title", "heading"):
             if text:
                 blocks.append({"kind": "heading", "level": 2, "text": text})
+        elif kind == "text" and entry.get("text_level") is not None:
+            # Content List V1 marks a title with ``text_level`` on a text item.
+            try:
+                level = int(entry.get("text_level") or 1)
+            except (TypeError, ValueError):
+                level = 1
+            if text:
+                blocks.append({"kind": "heading", "level": max(1, min(level, 6)), "text": text})
         elif kind == "table":
             body = entry.get("table_body") or ""
             rows = _html_table(str(body)) or _grid_to_rows(entry.get("table_cells"))
+            caption = entry.get("table_caption") or []
+            if isinstance(caption, list):
+                caption = " ".join(str(c) for c in caption)
             if rows:
-                blocks.append({"kind": "table", "rows": rows})
+                blocks.append({"kind": "table", "rows": rows, "caption": str(caption)})
             elif text:
                 blocks.append({"kind": "text", "text": text})
         elif kind in ("image", "figure"):
             caption = entry.get("img_caption") or entry.get("image_caption") or []
+            if isinstance(caption, list):
+                caption = " ".join(str(c) for c in caption)
+            blocks.append({"kind": "figure", "area": 0.0, "caption": str(caption)})
+        elif kind == "chart":
+            caption = entry.get("chart_caption") or []
             if isinstance(caption, list):
                 caption = " ".join(str(c) for c in caption)
             blocks.append({"kind": "figure", "area": 0.0, "caption": str(caption)})
@@ -865,6 +882,213 @@ def _html_table(html: str) -> list[list[str]]:
         if any(cells):
             rows.append(cells)
     return rows
+
+
+# ------------------------------------------------------------ MinerU middle JSON
+# MinerU 4.2.3 writes ``markdown.md``, ``middle_json.json`` and
+# ``structured_content.json`` into its ``-f zip`` archive. There is no
+# ``content_list.json`` any more: the middle JSON is the authoritative block
+# tree (``docvortex`` schema), with 0-1 normalised bboxes and typed blocks.
+_MINERU_FURNITURE = {"header", "footer", "page_number"}
+
+
+def _mineru_spans_text(content: object) -> str:
+    """Flatten Middle JSON inline spans (and nested link children) to text."""
+    if isinstance(content, str):
+        return content
+    if not isinstance(content, list):
+        return ""
+    parts: list[str] = []
+    for span in content:
+        if isinstance(span, str):
+            parts.append(span)
+            continue
+        if not isinstance(span, dict):
+            continue
+        value = span.get("content")
+        if isinstance(value, str):
+            parts.append(value)
+        elif isinstance(value, list):
+            parts.append(_mineru_spans_text(value))
+        else:
+            parts.append(_mineru_spans_text(span.get("children")))
+    return "".join(parts)
+
+
+def _mineru_bbox(value: object) -> list[float] | None:
+    """Validate and round a 0-1 ``[x0, y0, x1, y1]`` bbox."""
+    if not isinstance(value, (list, tuple)) or len(value) != 4:
+        return None
+    try:
+        box = [round(float(item), 4) for item in value]
+    except (TypeError, ValueError):
+        return None
+    if not all(0.0 <= item <= 1.0 for item in box) or box[2] <= box[0] or box[3] <= box[1]:
+        return None
+    return box
+
+
+def _mineru_area(bbox: list[float] | None) -> float:
+    """Normalised bbox area as a fraction of the page."""
+    if not bbox:
+        return 0.0
+    return round((bbox[2] - bbox[0]) * (bbox[3] - bbox[1]), 4)
+
+
+def _mineru_child(block: dict, kind: str) -> dict | None:
+    for child in block.get("content") or []:
+        if isinstance(child, dict) and str(child.get("type") or "").lower() == kind:
+            return child
+    return None
+
+
+def _mineru_annotation(block: dict, kind: str) -> str:
+    for child in block.get("content") or []:
+        if isinstance(child, dict) and str(child.get("type") or "").lower() == kind:
+            return _mineru_spans_text(child.get("content")).strip()
+    return ""
+
+
+def _mineru_list_lines(block: dict, depth: int = 0) -> list[str]:
+    """Flatten nested list/index blocks into indented Markdown bullets."""
+    lines: list[str] = []
+    for child in block.get("content") or []:
+        if not isinstance(child, dict):
+            continue
+        kind = str(child.get("type") or "").lower()
+        if kind in ("list", "index"):
+            lines.extend(_mineru_list_lines(child, depth + 1))
+            continue
+        text = _mineru_spans_text(child.get("content")).strip()
+        if text:
+            lines.append("  " * depth + "- " + text)
+    return lines
+
+
+def _mineru_block(raw: object) -> dict | None:
+    """Convert one Middle JSON block to AIO's block shape."""
+    if not isinstance(raw, dict):
+        return None
+    kind = str(raw.get("type") or "").lower()
+    if kind in _MINERU_FURNITURE:
+        return None
+    bbox = _mineru_bbox(raw.get("bbox"))
+    extra: dict = {"bbox": bbox} if bbox else {}
+
+    if kind in ("doc_title", "paragraph_title"):
+        text = _mineru_spans_text(raw.get("content")).strip()
+        if not text:
+            return None
+        level = raw.get("level")
+        try:
+            level = int(level)
+        except (TypeError, ValueError):
+            level = 1 if kind == "doc_title" else 2
+        return {"kind": "heading", "level": max(1, min(level, 6)), "text": text, **extra}
+
+    if kind in ("text", "ref_text", "aside_text", "page_footnote"):
+        text = _mineru_spans_text(raw.get("content")).strip()
+        return {"kind": "text", "text": text, **extra} if text else None
+
+    if kind == "equation":
+        text = str(raw.get("content") or "").strip()
+        return {"kind": "equation", "text": text, **extra} if text else None
+
+    if kind in ("list", "index"):
+        lines = _mineru_list_lines(raw)
+        return {"kind": "text", "text": "\n".join(lines), **extra} if lines else None
+
+    if kind == "image":
+        caption = _mineru_annotation(raw, "image_caption")
+        footnote = _mineru_annotation(raw, "image_footnote")
+        body = _mineru_child(raw, "image_body") or {}
+        return {
+            "kind": "figure",
+            "area": _mineru_area(bbox),
+            "caption": " ".join(part for part in (caption, footnote) if part),
+            "image_path": str(body.get("image_path") or ""),
+            **extra,
+        }
+
+    if kind == "table":
+        body = _mineru_child(raw, "table_body") or {}
+        caption = _mineru_annotation(raw, "table_caption")
+        footnote = _mineru_annotation(raw, "table_footnote")
+        html = body.get("content")
+        rows = _html_table(str(html or ""))
+        if rows:
+            note = " ".join(part for part in (caption, footnote) if part)
+            return {"kind": "table", "rows": rows, "caption": note, **extra}
+        text = _mineru_spans_text(html).strip()
+        if text:
+            return {"kind": "text", "text": text, **extra}
+        return {
+            "kind": "figure",
+            "area": _mineru_area(bbox),
+            "caption": " ".join(part for part in (caption, footnote) if part),
+            **extra,
+        }
+
+    if kind == "chart":
+        caption = _mineru_annotation(raw, "chart_caption")
+        footnote = _mineru_annotation(raw, "chart_footnote")
+        body = _mineru_child(raw, "chart_body") or {}
+        return {
+            "kind": "figure",
+            "area": _mineru_area(bbox),
+            "caption": " ".join(part for part in (caption, footnote) if part),
+            "image_path": str(body.get("image_path") or ""),
+            **extra,
+        }
+
+    if kind == "code":
+        body = _mineru_child(raw, "code_body") or _mineru_child(raw, "algorithm_body") or {}
+        text = str(body.get("content") or "").strip()
+        return {"kind": "text", "text": text, **extra} if text else None
+
+    text = _mineru_spans_text(raw.get("content")).strip()
+    return {"kind": "text", "text": text, **extra} if text else None
+
+
+def parse_mineru_middle_json(data: object) -> dict[int, PageResult] | None:
+    """Convert MinerU's ``middle_json.json`` (0-based ``page_idx``) to pages."""
+    if not isinstance(data, dict):
+        return None
+    pages = data.get("pages")
+    if not isinstance(pages, list) or not pages:
+        return None
+    results: dict[int, PageResult] = {}
+    for page in pages:
+        if not isinstance(page, dict):
+            continue
+        try:
+            page_index = int(page.get("page_idx", -1))
+        except (TypeError, ValueError):
+            continue
+        if page_index < 0:
+            continue
+        page_no = page_index + 1
+        blocks: list[dict] = []
+        for raw in page.get("blocks") or []:
+            block = _mineru_block(raw)
+            if block is not None:
+                blocks.append(block)
+        if not blocks:
+            continue
+        results[page_no] = PageResult(
+            page_no=page_no,
+            markdown=render_markdown(blocks),
+            source="mineru",
+            blocks=blocks,
+            flags={
+                "tables": sum(1 for b in blocks if b["kind"] == "table"),
+                "equations": sum(1 for b in blocks if b["kind"] == "equation"),
+                "figures": sum(1 for b in blocks if b["kind"] == "figure"),
+                "lines": len(blocks),
+            },
+        )
+    return results or None
+
 
 
 # ------------------------------------------------------------------ processes
@@ -907,33 +1131,81 @@ def docling_pages(path: str, executable: str) -> dict[int, PageResult] | None:
         return parse_docling_json(data)
 
 
+def _read_json_file(path: Path) -> object | None:
+    try:
+        return json.loads(path.read_text(encoding="utf-8", errors="replace"))
+    except (OSError, ValueError):
+        return None
+
+
+def _mineru_from_zip(archive: Path) -> dict[int, PageResult] | None:
+    """Read ``middle_json.json`` (or a legacy ``content_list.json``) from a zip."""
+    try:
+        with zipfile.ZipFile(archive) as bundle:
+            names = {Path(info.filename).name: info for info in bundle.infolist()}
+            for wanted, parser in (
+                ("middle_json.json", parse_mineru_middle_json),
+                ("content_list.json", parse_mineru_content_list),
+            ):
+                info = names.get(wanted)
+                if info is None:
+                    continue
+                try:
+                    payload = json.loads(bundle.read(info).decode("utf-8", errors="replace"))
+                except (KeyError, ValueError, zipfile.BadZipFile):
+                    continue
+                pages = parser(payload)
+                if pages:
+                    return pages
+    except (OSError, zipfile.BadZipFile):
+        return None
+    return None
+
+
 def mineru_pages(path: str, executable: str) -> dict[int, PageResult] | None:
-    """Run MinerU and import its ``content_list.json``, or None."""
+    """Run the MinerU batch parser and import its middle JSON, or None.
+
+    MinerU 4.x split into two commands: ``mineru-kit`` is the stateless batch
+    converter, while ``mineru`` is a client for a running doclib server whose
+    ``parse`` only prints Markdown. The batch call is tried first; the doclib
+    path stays as a fallback for users who run that server themselves.
+    """
     exe = shutil.which(executable) or (executable if Path(executable).expanduser().is_file() else "")
     if not exe:
         return None
-    name = Path(exe).name.lower()
     with tempfile.TemporaryDirectory(prefix="aiolocal-mineru-") as tmp:
         out = Path(tmp)
-        attempts = [[exe, "parse", str(path), "--output", str(out)]]
-        if "kit" not in name:
-            attempts.append([exe, "parse", str(path), "--output", str(out), "--pages", "all"])
-        for args in attempts:
-            if _run_cli(args, timeout=3600):
-                break
-        candidate = None
-        for pattern in ("*content_list*.json", "*.json"):
-            matches = list(out.rglob(pattern))
-            if matches:
-                candidate = matches[0]
-                break
-        if candidate is None:
-            return None
-        try:
-            data = json.loads(candidate.read_text(encoding="utf-8", errors="replace"))
-        except (OSError, ValueError):
-            return None
-        return parse_mineru_content_list(data)
+        archive = out / "result.zip"
+        if _run_cli([exe, "parse", str(path), "-o", str(archive), "-f", "zip"], timeout=3600):
+            pages = _mineru_from_zip(archive)
+            if pages:
+                return pages
+        # ``-f zip`` is the only format that bundles assets, but a build that
+        # cannot write a zip may still write the middle JSON directly.
+        middle = out / "result.json"
+        if _run_cli(
+            [exe, "parse", str(path), "-o", str(middle), "-f", "middle_json"],
+            timeout=3600,
+        ):
+            payload = _read_json_file(middle)
+            pages = parse_mineru_middle_json(payload)
+            if pages:
+                return pages
+        # Legacy doclib client: needs ``mineru server`` running, writes Markdown.
+        legacy = out / "doclib"
+        legacy.mkdir(exist_ok=True)
+        if _run_cli([exe, "parse", str(path), "--output", str(legacy)], timeout=3600):
+            candidate = _find_json(legacy, "content_list")
+            if candidate is not None:
+                payload = _read_json_file(candidate)
+                pages = (
+                    parse_mineru_middle_json(payload)
+                    if isinstance(payload, dict)
+                    else parse_mineru_content_list(payload)
+                )
+                if pages:
+                    return pages
+        return None
 
 
 # -------------------------------------------------------------------- choosing

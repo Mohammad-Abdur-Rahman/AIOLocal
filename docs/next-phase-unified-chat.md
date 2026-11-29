@@ -1,164 +1,347 @@
-# Next phase — unified tool-calling chat
+# Next phase — unified tool-calling chat (v2, source-verified)
 
-Status: **plan** (not implemented). This document scopes the work to turn the
-current chat into a single "ultimate assistant" surface with safe tool calling:
-web fetch, file edits, reverse-engineering tools, document/image upload, and
-coding (OpenCode-style) — all inside one conversation.
+Status: **plan only, nothing implemented.** Every claim below was checked against
+the actual sources on this machine; the evidence is cited inline as
+`file:line`. Anything not backed by a citation is marked **unverified**.
 
-## What already exists
+Supersedes v1 of this document. Two v1 assumptions were wrong and are corrected
+here:
 
-| Capability | Where | Reuse |
+1. v1 proposed a Python agent loop that re-implements file/shell tools. That
+   would fork OpenCode's permission, diff and codemode machinery. The chat
+   delegates tool execution to the embedded OpenCode session over its HTTP API.
+2. v1 assumed `merge_pages` picks the best source per page. It picks per *page*
+   by character count, which structurally cannot prefer a richer *diagram*
+   description. Parsing needs a block-level merge.
+
+---
+
+## 0. Verification table
+
+| Claim | Evidence |
+| --- | --- |
+| `docling <path> --to json --output <dir>` is a valid call | `docling/cli/main.py:447-462` (`_DefaultCommandGroup`, `default_command="convert"`), `:574`; `--output` is a directory `Path` at `:1535-1537`; `--output-file` for an exact path at `:1538-1547` |
+| Docling `json` is a real output format | `OutputFormat.JSON = "json"` in `docling/datamodel/*` |
+| AIO's Docling call is correct | `aiolocal/extract.py:899` — matches the CLI contract above |
+| `mineru` is the **doclib** CLI, not a batch parser | `pyproject.toml [project.scripts]` → `mineru = mineru.cli.main:main`; commands are `parse/read/show/search` over a running server (`mineru/cli/commands/*.py`) |
+| `mineru parse` defaults to the first 10 pages and prints text | README:154 ("defaults to the first 10 PDF pages"), `mineru/cli/commands/parse.py:79-101` |
+| `mineru-kit parse` is the stateless batch parser | `pyproject.toml` → `mineru-kit = mineru.kit.main:main`; `mineru/kit/commands/parse.py:32-50` (`-o` required, `-p/--pages`, `-f markdown\|middle_json\|zip`) |
+| `content_list.json` only exists in the `zip` artifact | `mineru/parser/base.py:80-97` writes `markdown.md`, `middle_json.json`, `structured_content.json` + assets; renderer is `mineru/render/content_list.py` |
+| AIO's MinerU call is **wrong** | `aiolocal/extract.py:918-920` invokes `mineru parse … --output <dir>` which is the doclib client path |
+| MCP servers are configured as `mcp.servers.<name>` | `schema/src/config/mcp.ts:14-19`; `schema/src/mcp.ts:26-35` (`LocalConfig`: `type`, `command[]`, `cwd?`, `environment?`, `disabled?`, `codemode?`) |
+| Config file changes are picked up live (no restart) | `core/src/config/plugin/source.ts:46-73` watches configured sources; `core/src/plugin/supervisor.ts:124-166` reloads |
+| Config **cannot** be patched over HTTP except `shell` | `schema/src/config.ts:123-126` (`Patch = { shell }`); `protocol/src/groups/config.ts:35-44` |
+| Per-session permissions **can** be patched over HTTP | `protocol/src/groups/session.ts:306-317` (`session.update` payload includes `permissions: Permission.Ruleset`) |
+| Permission rules: `{action, resource, effect}`, last match wins | `schema/src/permission.ts:59-66`; `core/src/tool.ts:500-503` (`findLast` + `Wildcard.match`) |
+| A `resource:"*"` + `deny` rule **removes** the tool from the catalog | `core/src/tool.ts:500-506` (`whollyDisabled`), `:325-333` (snapshot filter) |
+| `execute.before` can reject one call with a friendly error | `plugin/src/effect/tool.ts:44-60` (`ToolFailures`), `plugin/src/promise/adapter.ts:265-297` |
+| MCP tool action name is `namespace_tool`, dots → underscores | `core/src/tool/mcp.ts:23-25`; `core/src/tool/runtime.ts:300-305` |
+| A local plugin must be a **directory**, watched, `<dir>/server` or `<dir>/index` | `core/src/config/plugin/source.ts:151-160` (rejects a file path); `plugin/src/host.ts:56-58` |
+| Plugin module shape: default export `{id, effect}` or `{id, setup}` | `core/src/plugin/module.ts:81-94` |
+| `websearch: false` in config **hides** the tool | `core/src/config/plugin/websearch.ts:13-16`; `core/src/session/context.ts:164,180`; `core/src/tool/model-policy.ts:16` |
+| OpenCode's own websearch is provider-plugin based, and `websearch_disabled` is an HTTP 400 | `core/src/tool/plugin/websearch.ts`; `server/src/handlers/websearch.ts:37-38` |
+| AIO already has deterministic strict-index folding | `aiolocal/tasks.py:1388-1394` (`_STRICT_LINE_RE`), `:1618` (`_topic_key`), `:1685-1711` (`_aggregate_strict`) |
+| Re-appending a page updates the tree chunk in place, ordinal preserved | `aiolocal/memory/tree.py:341-409`; key is `page:{n}` at `treebuild.py:387` |
+| Rolled-up parents are consumed and never re-read | `aiolocal/memory/tree.py:485-513` (`_next_group` takes only `parent_id IS NULL` children) |
+
+---
+
+## 1. Defects to fix before any new feature
+
+Ordered by user-visible impact. P0 blocks the rest.
+
+### P0-1 — The "compile the draft" answer breaks the strict format
+
+Diagnosed from the live database (`%LOCALAPPDATA%\AIOLocal\data\memory.db`,
+conversation `179561804829334e51deac9ad123f`).
+
+The final assistant message (5,879 chars, 17 topic lines) violates the user's
+own rules three ways:
+
+1. numbered prefixes (`1. `, `2. ` …) where the spec says output *only*
+   `Topic Name: x, y, z`;
+2. two topics are not ascending — `Graphs & Kinematics` ends `… 575, 76, 77`
+   and `Legacy / Out-of-Current-Syllabus` contains `270, 269`;
+3. topic names were shortened (`Number:` instead of
+   `Number: Arithmetic, Fractions, Decimals, Percentages & Ratio`).
+
+Root cause is not the parser and not truncation: the turn was a **plain chat
+completion**. Sorting, dedupe and exact naming were being requested from the
+model in prose. `tasks.py` already does all three deterministically, and
+`_STRICT_LINE_RE` already tolerates the `1. ` prefix.
+
+**Fix.** In the chat path, classify the turn (reuse
+`looks_like_bulk_task` at `tasks.py:174` and add a "compile/aggregate" variant),
+and when it matches, post-process the model's text through `_aggregate_strict`
+before it is streamed and stored. Never trust prose for ordering. Same fold for
+`draft()` (already done) and for the final answer (currently not).
+
+### P0-2 — MinerU never actually runs
+
+`aiolocal/extract.py:918-920` invokes the doclib client. On a machine with no
+`mineru server` this fails, and `_find_json` then falls back to "any `*.json` in
+the temp dir", which can read the wrong artifact.
+
+**Fix.** Call `mineru-kit parse <path> -o <out>/result.zip -f zip`, unzip
+`content_list.json` (fall back to `*content_list*.json`, then `middle_json.json`
+through a new `parse_mineru_middle_json`). Keep `mineru parse` only as an
+explicit, documented opt-in for users who run the doclib server.
+
+### P0-3 — `merge_pages` cannot prefer a better diagram description
+
+`extract.py:940-956` compares `page.chars`. A page whose diagram is described in
+a dozen words loses to native text every time.
+
+**Fix.** Merge at block level: normalise each source into `Block` records with a
+bbox, union them per page by bbox IOU, keep the richer text per region, and keep
+source provenance (`native|docling|mineru|vlm`) on every block so the UI can show
+where a line came from.
+
+### P0-4 — Re-parsing a document leaves stale parent summaries
+
+`append_document_page` updates `page:{n}` in place (`tree.py:341-409`), which is
+correct, but `rollup` has already consumed those children into parents
+(`tree.py:485-513`). Richer text therefore never reaches the tree above the leaf
+level.
+
+**Fix.** Before re-appending a document's pages, delete that document's
+`tree_nodes` + `tree_node_usage` rows in the same transaction, leaving chunks
+intact, then `kick` the tree so parents regenerate from the new leaves.
+
+---
+
+## 2. Unified chat architecture
+
+One window, one conversation. AIO owns memory, knowledge, documents and the
+permission checklist; OpenCode owns code execution.
+
+```
+┌ AIO UI (single chat) ──────────────────────────────┐
+│ message → /v1/chat/completions (gateway)           │
+│ tool cards ← SSE  tool_start / tool_result         │
+└───────────────┬────────────────────────────────────┘
+                │
+        ┌───────▼────────┐   prompt + tools   ┌──────────────────┐
+        │ gateway.py     │───────────────────►│ OpenCode session │
+        │ (memory, KB,   │◄───────────────────│  (HTTP, loopback)│
+        │  web policy)   │   tool_calls       └────────┬─────────┘
+        └───────┬────────┘                            │ MCP (stdio)
+                │ tools it owns                       ▼
+                │                            ┌──────────────────┐
+                │                            │ rea-agents mcp   │
+                │                            └──────────────────┘
+                ▼
+      document.* / memory.* / image.*
+```
+
+**Delegation rule.** A tool belongs to exactly one executor:
+
+| Tool group | Executor | Why |
 | --- | --- | --- |
-| OpenAI-compatible proxy, streams `tool_calls` | `aiolocal/gateway.py` | The wire format is already handled (stream + non-stream assembly). |
-| Safe web search/fetch | `aiolocal/websearch.py` | Reuse `sanitise_query`, host-allow/deny, body caps, no-redirect policy. |
-| Code workspace + OpenCode bridge | `aiolocal/code.py` | Reuse `CodeWorkspace` root confinement for file tools. |
-| Reverse engineering | `aiolocal/reverse.py` | Wrap as tools. |
-| Document analysis + extraction | `aiolocal/documents.py`, `aiolocal/extract.py` | Expose page/lookup tools over `document_pages`. |
-| Image upload/generation | `aiolocal/images.py`, `aiolocal/models.py` | Image tools + prompt-attached images. |
-| Long-term memory (tree) | `aiolocal/memory/*` | `remember` / `recall` tools over the tree. |
-| Auth + path safety | `aiolocal/security.py` (`safe_join`, host/origin guards) | Every file tool goes through `safe_join`. |
-| SSE event bus | `aiolocal/events.py` | Stream tool activity to the UI. |
+| `read/grep/glob/edit/patch/write/bash`, skills, subagents | OpenCode | Permission model, diffs, codemode already exist |
+| REA families (19) | OpenCode via MCP | REA advertises its own tools; AIO only chooses families |
+| `document.*` (page text, regions, index) | AIO | Owned by `documents.py` |
+| `memory.*` (recall, outline) | AIO | Owned by `memory/` |
+| `image.generate`, knowledge search | AIO | Owned by `images.py`, `knowledge.py` |
+| `websearch` | AIO policy, OpenCode surface | One switch must govern both (§4) |
 
-The proxy plumbing is done; the **missing** pieces are (1) a server-side tool
-registry + executor, (2) an agent loop that runs model → tool → model until done,
-and (3) a UI that renders tool activity. Those are the deliverables below.
+**Transport.** `CodeWorkspace` already starts `opencode serve` on a loopback port
+with a password (`code.py:441-526`), writes its config (`code.py:637-674`), and
+already has an authenticated client: `CodeWorkspace._api` sends
+`Authorization: Basic opencode:<password>` (`code.py:315-337`). The gateway reuses
+that client. No new process, no new port, no new credential.
 
-## 1. Tool registry — `aiolocal/tools.py`
+**AIO-native tools reach OpenCode as tools.** Two options; option B is chosen:
 
-A declarative registry so tools are data, not scattered branches:
+- **A (rejected)** — inject AIO tools into the OpenCode catalog by writing a
+  plugin that proxies to AIO. Extra hop, and the tool then appears twice.
+- **B (chosen)** — AIO keeps its tools in its own gateway catalog
+  (`tools=[...]` on the upstream request) and lets the *model* choose. OpenCode
+  tools arrive through the same `tools` array because OpenCode is the model's
+  only tool executor. The gateway never re-implements a file tool.
 
-```python
-@dataclass(frozen=True)
-class ToolSpec:
-    name: str                 # "read_file"
-    description: str
-    parameters: dict          # JSON Schema for the "function.parameters" field
-    handler: Callable[["ToolContext", dict], str]
-    risk: Literal["safe", "write", "exec", "network"]
-    requires_approval: bool   # write/exec default True unless session grants it
+---
+
+## 3. The checklist (one control, three states)
+
+The user asked for check/uncheck that does not clutter the UI and does not lie to
+OpenCode. Three states per group, stored per conversation:
+
+| State | Mechanism | Model sees |
+| --- | --- | --- |
+| `on` | no rule | tool in catalog, call works |
+| `soft_off` | `execute.before` hook rejects with `Tool.Error("… is turned off in AIO Local. Enable it in the Tools panel.")` | tool in catalog, call returns a friendly message |
+| `hard_off` | deny rule `{action, resource:"*", effect:"deny"}` | tool absent from catalog |
+
+Default: everything `on` except `bash`/`edit` (`ask` by OpenCode's own agent
+policy) and `websearch` (`soft_off` unless the AIO setting is on).
+
+- `soft_off` is what the user asked for search: **OpenCode is never told search
+  is off**, it just gets a clean refusal text. This is why `websearch: false`
+  must **not** be written to the OpenCode config (§0, and §4).
+- `hard_off` exists because some users genuinely want the tool gone; it is the
+  only state that shrinks the catalog.
+- Rules are applied with `PATCH /api/session/:id {permissions}` — live, no
+  restart, per conversation. The AIO conversation id is stored in the session's
+  `metadata` so a reload re-applies the right set.
+
+**Storage.** A `conversation_tools` table: `(conversation_id, group, state,
+updated_at)`. Written by `POST /api/v1/tools/state`, read by the gateway before
+each turn.
+
+**UI (no clutter).** One collapsed row under the composer: `Tools · 4 of 6
+groups`. Expanding it shows the existing card style from `renderCode`
+(`app.js:2437`) and `renderReverseTools` (`app.js:2615`): a group header with a
+tri-state checkbox, and per-tool rows only when the group is expanded. Counts,
+not badges, on the collapsed state.
+
+---
+
+## 4. Search: one switch, two surfaces
+
+Requirements: free/private engine, works in both AIO chat and OpenCode, and
+disabling must not inform OpenCode.
+
+- AIO side already implements DuckDuckGo HTML, SearXNG and Brave with rate
+  limits and host validation (`websearch.py`), settings `web_search_enabled`,
+  `web_search_backend`, `searxng_url` (`config.py:135-139`).
+- OpenCode side: its built-in `websearch` tool is provider-plugin based and
+  reports `websearch_disabled` as an HTTP 400 when unavailable
+  (`server/src/handlers/websearch.ts:37-38`). We do **not** set
+  `websearch: false`; that hides the tool and would be "telling OpenCode".
+- Instead the AIO plugin (§5) registers `execute.before` for `websearch`
+  (and any `*_search` MCP action) and, when the AIO switch is off, throws a
+  `Tool.Error` with: *"Web search is turned off in AIO Local. Turn it on in the
+  Tools panel to search."* The model sees a normal tool error and can adapt.
+- When the switch is on, the AIO plugin calls AIO's
+  `POST /api/v1/web/search` with the local token, so both surfaces share one
+  engine, one rate limit and one safety policy. If OpenCode has no provider
+  configured, the AIO plugin supplies the results directly.
+
+---
+
+## 5. The AIO OpenCode plugin
+
+A small local plugin directory, written by `CodeWorkspace.write_config()` next to
+`opencode.json`, then referenced from `plugins: [ "<abs path>" ]`.
+
+Shape (verified against `core/src/plugin/module.ts:81-94` and
+`plugin/src/host.ts:56-58`):
+
+```
+%LOCALAPPDATA%\AIOLocal\config\opencode-plugin\
+  package.json     { "name": "aio-tools", "type": "module", "version": "1.0.0" }
+  index.js         export default { id: "aio.tools", setup(ctx) { … } }
 ```
 
-- `registry.all_specs()` → the `tools=[...]` array sent to the model (only for
-  models that support function calling; detect via `models.py` capability flag or
-  an allowlist in settings — never assume).
-- `registry.run(name, args, ctx)` → validates args against the schema, checks the
-  session's permission set for `risk`, then calls `handler` inside a try/except
-  that returns a short, user-safe error string (never a traceback).
+`setup(ctx)` uses only verified hooks:
 
-### Initial tool set
+- `ctx.tool.hook("execute.before", …)` — enforce `soft_off`, and inject the
+  friendly search refusal (§4). Rejecting with `Tool.Error` fails one call only
+  (`plugin/src/effect/tool.ts:44-60`).
+- `ctx.tool.transform(editor => …)` — optional; can hide tools per conversation
+  without touching global config.
+- `ctx.session.hook("…")` — **unverified** which session events exist; check
+  `plugin/src/effect/session.ts:214-222` before relying on any of them. The
+  known ones are `experimental.model.resolve`, `model.request`, `http.*`,
+  `experimental.ws.*`, `experimental.idle`.
 
-**Web (risk: network)**
-- `web_search(query)` → `websearch.py`, already sandboxed.
-- `web_fetch(url)` → GET only, `http/https` only, private/loopback blocked,
-  2 MB cap, no redirects, HTML→text. **No message leakage:** the user's chat
-  history is never sent to the remote host; only the URL is fetched and the
-  *result* is injected back as untrusted data.
+The plugin reads the current checklist from AIO over loopback
+(`GET /api/v1/tools/state?conversation=…`) and caches it for a few seconds. It
+never writes AIO state; the panel does.
 
-**Files (risk: write) — confined to the CodeWorkspace root**
-- `list_dir(path)`, `read_file(path, [max_bytes])`, `grep(pattern, [path])`
-- `write_file(path, content)`, `edit_file(path, old, new)` (exact-match, like
-  this agent), `apply_patch` optional later.
-- All paths resolved with `security.safe_join(root, path)`; escapes rejected.
-  Edits emit a unified diff to the UI and to the transcript.
+**MCP.** `opencode.json` gains:
 
-**Command (risk: exec, approval required)**
-- `run_command(cmd, cwd)` behind an allowlist + timeout; off by default.
-
-**Reverse engineering (risk: safe/exec)** — thin wrappers over `reverse.py`.
-
-**Documents (risk: safe)**
-- `document.list()`, `document.search(query)`, `document.page(doc_id, n)` over
-  `document_pages`; returns page text so answers can cite page numbers.
-
-**Images (risk: safe)**
-- `image.generate(prompt)` via `images.py` + ModelManager; result rendered inline.
-
-**Memory (risk: safe)**
-- `memory.remember(text)`, `memory.recall(query)` over the tree (beam back-trace).
-
-## 2. Agent loop — `aiolocal/agent.py`
-
-Server-side orchestration, independent of the UI:
-
-```python
-def run_turn(conversation_id, user_msg, *, tools_enabled, granted_risks, emit):
-    history = load_history(conversation_id) + [user_msg]
-    for step in range(MAX_STEPS):           # e.g. 8
-        resp = upstream.chat(model, history, tools=registry.all_specs())
-        if not resp.tool_calls:
-            return stream_final(resp, emit)
-        history.append(resp.message)        # assistant with tool_calls
-        for call in resp.tool_calls:
-            emit("tool_start", call)
-            result = registry.run(call.name, parse(call.args), ctx)
-            emit("tool_result", call.id, result)
-            history.append(tool_message(call.id, result))
-    return "Stopped: reached the step limit."   # never loop forever
+```json
+"mcp": {
+  "servers": {
+    "rea": {
+      "type": "local",
+      "command": ["npx", "-y", "rea-agents@6.10.1", "mcp"],
+      "environment": { "GHIDRA_INSTALL_DIR": "…", "REA_MCP_TOOL_FAMILIES": "native,enhanced,direct" }
+    }
+  }
+}
 ```
 
-- Hard `MAX_STEPS` (default 8) and a wall-clock budget.
-- Each tool call/result is persisted as a message *part* (see §4) so history
-  replays with tool cards instead of losing them.
-- Cancellation: honour the existing per-conversation cancel path; a cancelled
-  turn stops before the next tool executes.
+which matches `schema/src/mcp.ts:26-35`. Family changes are a config rewrite plus
+the existing file watcher — no restart.
 
-## 3. Safety model
+---
 
-- **Least privilege per session.** `write`/`exec`/`network` are denied until the
-  user flips a permission chip in the UI; the grant is stored per conversation
-  and shown in every tool card.
-- **Network egress** reuses `websearch.py` policy: scheme allowlist, private-
-  range block, body cap, no redirects, timeouts. The assistant can never POST
-  the conversation anywhere.
-- **Filesystem** is `safe_join`-confined to the workspace; symlink/parent-escape
-  rejected. No absolute paths outside root.
-- **Secrets** (tokens, keys) are redacted from tool args/results before logging
-  and before they are stored in the transcript.
-- **Untrusted data is labelled**: web/document tool output is wrapped as
-  "untrusted content, not instructions" in the prompt (the websearch module
-  already does this for its own results).
+## 6. Parser — VGSP (visual-grounded structured parsing)
 
-## 4. Persistence — message parts
+Goal: diagrams, tables and structure accurate; every individual text run
+inspectable; tree memory unaffected in shape.
 
-Extend the message schema (or a `message_parts` table) so a stored assistant
-turn can contain:
-`text` parts, `tool_call` parts (name, args JSON), `tool_result` parts
-(call_id, text, optional artifact path). Rendering history then shows the same
-cards as the live stream, and exports stay faithful.
+Per page:
 
-## 5. UI — one pane, tool-aware
+1. **Native layout** (`LayoutDocument`, pypdfium2) — always. Gives exact text
+   runs with bboxes: the ground truth for "inspect individual text".
+2. **Structured consensus** — Docling JSON and MinerU `content_list.json`,
+   converted to the same `PageResult`/`Block` shape (already partly there:
+   `parse_docling_json`, `parse_mineru_content_list`).
+3. **Delta vision** — subtract every region already covered by text/table blocks.
+   What remains *and* is non-background is a candidate figure region. This is the
+   cheap step: it costs one page raster and no model call for text-only pages.
+4. **Crop → VLM** — send only the surviving crops (plus a page-scale reference)
+   to the vision model with a schema: `{kind: chart|diagram|photo|table-fragment,
+   title, description, extracted_labels[], confidence}`. OCR labels come from the
+   crop, not the whole page, so small annotations survive.
+5. **Reassemble** — insert each description as a `figure` block at the crop's
+   bbox position, keeping reading order. Store crops as assets so the chat can
+   show them.
+6. **Provenance** — every block records `source` and `confidence`; the merged
+   page keeps a per-block audit trail.
 
-Reuse `aiolocal/web/app.js` chat; add:
+**Inspection API** (the "model can inspect individual text" requirement):
 
-- **Tool card**: name, collapsible args, status (running/ok/error), result body,
-  and for file edits an inline diff; for images a thumbnail; for web fetch the
-  source URL + size.
-- **Permission bar**: chips for `write`, `exec`, `network`, default off, with a
-  clear "granted for this conversation" state.
-- **Stream integration**: consume `tool_start` / `tool_result` SSE events; keep
-  text streaming as it is today.
-- **Uploads**: attach a document (existing analyze pipeline) or an image to a
-  message; the model receives extracted page text / the image as a vision part.
+- `document.outline(doc_id)` → sections, pages, block counts.
+- `document.page(doc_id, n, {blocks: "text|all"})` → ordered blocks with bbox and
+  source.
+- `document.block(doc_id, n, block_id)` → exact text of one run (native box) or
+  one crop description (vision), never a re-summary.
 
-## 6. Model gating
+All three read the same `document_pages` rows the tree is built from, so
+inspection and memory cannot disagree.
 
-Only offer `tools` when the active model advertises function-calling support
-(add a capability check in `models.py`). If the model has none, the agent loop
-runs text-only (current behaviour) so nothing regresses.
+**Cost control.** Steps 3-5 run only on pages that `needs_vision`
+(`extract.py:997-1020`) already flags, plus pages where Docling and MinerU
+disagree about structure. A 583-page paper is ~90 flagged pages, not 583.
 
-## 7. Rollout & tests
+---
 
-1. `tools.py` with schema validation + `safe_join` confinement — unit tests for
-   path escape, arg validation, risk gating.
-2. `agent.py` with a scripted fake upstream — tests: tool round-trip, step cap,
-   cancellation, permission denial.
-3. Wire `/api/v1/chat` (or a new `/api/v1/agent/turn`) behind a settings flag.
-4. UI tool cards + permission chips; keep the flag off until the server tests and
-   a manual E2E pass.
-5. Safety review: confirm no path escapes, no arbitrary egress, no secret logs.
+## 7. Tree memory
 
-## Non-goals (this phase)
+Unchanged in shape: `kind="document"`, `ref_id=summary_id`, chunks `page:{n}`,
+rollup fan-out 3 (`tree.py:485+`). Required changes:
 
-- No multi-user or remote binding (stays loopback-only, per `__main__.py`).
-- No autonomous background agents; tools run only within a user-initiated turn.
-- No new network dependencies; web egress stays opt-in per message.
+1. Re-parse → delete that document's nodes/usage, re-append chunks, `kick`
+   (P0-4). Leaves keep their ordinals, so `page_from`/`page_to` stay monotonic.
+2. `append_document_page` gains the rendered blocks as an optional payload field
+   so a later `document.block` call can serve details without re-parsing. This
+   does **not** change `chunk_text` output, so retrieval scores are unaffected.
+3. Nothing in `retrieve.py` changes. Its document path
+   (`retrieve.py:386-495`) already reads page text by page number.
+
+---
+
+## 8. Rollout
+
+1. **P0-1** strict-index fold in the chat path + fixture test on the real
+   17-line answer (regression: sorting, dedupe, exact names, no prefixes).
+2. **P0-2** MinerU `mineru-kit … -f zip`; unit test the zip reader with a
+   synthetic archive.
+3. **P0-3** block-level merge; golden test comparing native/Docling/MinerU on
+   one diagram-heavy page.
+4. **P0-4** node invalidation on re-parse; test that a second parse keeps
+   `leaf_count` and regenerates roots.
+5. AIO plugin + MCP config in `write_config()`; E2E: coding turn calls
+   `read_file`, then an REA tool, then `websearch` with the switch off and
+   receives the friendly message.
+6. Checklist table + panel; E2E toggling `soft_off` mid-conversation without
+   restarting OpenCode.
+7. VGSP pipeline behind `parser = "vgsp"`; keep `native` as default until the
+   golden pages pass.
+
+Author: Mohammad Abdur Rahman. No push, tag or release until asked.

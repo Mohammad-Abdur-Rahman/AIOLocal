@@ -537,3 +537,224 @@ def test_sweep_is_a_no_op_when_everything_is_classified(tmp_path: Path):
     worker._ask = fake_ask
     worker._sweep_strict(worker.settings_store.load(), "m", task)
     assert calls == []
+
+
+# ------------------------------------------- final answer folded in the gateway
+# A "compile the draft" turn is a plain completion: no task runs, so the model's
+# own text is the deliverable. The real answer for a 583-page paper prefixed every
+# line with "1. ", and left "575, 76, 77" and "270, 269" out of order.
+_COMPILED_ANSWER = "\n".join(
+    [
+        "1. Number: Arithmetic, Fractions, Decimals, Percentages & Ratio: 1, 2, 3, 19",
+        "2. Surds & Indices: 274, 570",
+        "3. Graphs & Kinematics: 7, 8, 9, 575, 76, 77",
+        "4. Legacy / Out-of-Current-Syllabus (2019 & Earlier Papers): 265, 270, 269",
+    ]
+)
+
+
+def _assert_strict(text: str) -> None:
+    for line in text.splitlines():
+        assert not re.match(r"^\s*\d+[.)]\s", line), f"numbered prefix: {line!r}"
+        tail = line.rsplit(": ", 1)[-1]
+        if tail == "None":
+            continue
+        match = re.match(r"^(?P<pages>\d+(?:, \d+)*)$", tail)
+        assert match, f"bad page list: {line!r}"
+        nums = [int(x) for x in match.group("pages").split(", ")]
+        assert nums == sorted(nums), f"not ascending: {line!r}"
+        assert len(nums) == len(set(nums)), f"duplicate page: {line!r}"
+
+
+def test_fold_repairs_the_compiled_answer_without_a_topic_list():
+    from aiolocal.gateway import _fold_strict_index
+
+    folded = _fold_strict_index(_COMPILED_ANSWER, total_pages=583)
+    _assert_strict(folded)
+    # The stray tail is back where it belongs, and nothing was lost.
+    graphs = next(ln for ln in folded.splitlines() if ln.startswith("Graphs & Kinematics"))
+    assert graphs.endswith("7, 8, 9, 76, 77, 575")
+    legacy = next(ln for ln in folded.splitlines() if ln.startswith("Legacy"))
+    assert "265, 269, 270" in legacy
+    # The model's own topic order is kept when there is no list to snap onto.
+    assert folded.splitlines()[0].startswith("Number:")
+
+
+def test_fold_snaps_names_onto_the_users_list_and_fills_none():
+    from aiolocal.gateway import _fold_strict_index
+
+    topics = [
+        "Number: Arithmetic, Fractions, Decimals, Percentages & Ratio",
+        "Surds & Indices",
+        "Graphs & Kinematics",
+        "Legacy / Out-of-Current-Syllabus (2019 & Earlier Papers)",
+        "Statistics",
+    ]
+    instructions = "\n".join(f"- {t}" for t in topics)
+    folded = _fold_strict_index(
+        _COMPILED_ANSWER, user_text=instructions, total_pages=583
+    )
+    _assert_strict(folded)
+    lines = folded.splitlines()
+    # One line per topic, in the user's order, with the full spelling restored.
+    assert [ln.rsplit(": ", 1)[0] for ln in lines] == topics
+    assert lines[-1] == "Statistics: None"
+
+
+def test_fold_clamps_pages_that_do_not_exist():
+    from aiolocal.gateway import _fold_strict_index
+
+    folded = _fold_strict_index("Algebra: 1, 2, 999\nCalculus: 3, 3", total_pages=10)
+    assert folded == "Algebra: 1, 2\nCalculus: 3\n"
+
+
+def test_fold_merges_lines_that_name_the_same_topic():
+    from aiolocal.gateway import _fold_strict_index
+
+    folded = _fold_strict_index("number-theory: 5\nNUMBER THEORY: 6", total_pages=6)
+    assert folded == "number-theory: 5, 6\n"
+
+
+def test_fold_leaves_a_prose_answer_untouched():
+    from aiolocal.gateway import _fold_strict_index
+
+    prose = (
+        "Page 12 is about Statistics and also touches Probability: 12.\n"
+        "That is my reading of it."
+    )
+    assert _fold_strict_index(prose, total_pages=583) == prose
+    # A single topic line is not an index either.
+    single = "Algebra: 1, 2, 3"
+    assert _fold_strict_index(single, total_pages=10) == single
+
+
+def test_strict_index_turn_ignores_a_plain_question(tmp_path: Path):
+    import types
+
+    from aiolocal.gateway import _strict_index_turn
+
+    db = Database(tmp_path / "turns.db")
+    ctx = types.SimpleNamespace(db=db)
+    try:
+        # No documents, no topic list, no index wording: an ordinary question.
+        assert not _strict_index_turn(ctx, "c1", "What is on page 40?")
+        # A pasted index is recognised without any document attached.
+        pasted = _COMPILED_ANSWER + "\n5. Statistics: 14, 15"
+        assert _strict_index_turn(ctx, "c1", pasted)
+    finally:
+        db.close()
+
+
+def test_a_streamed_compile_turn_is_folded_before_the_client_sees_it(env):
+    """The client still gets SSE, but every frame carries the repaired index."""
+    import json as jsonlib
+
+    client = env["client"]
+    ctx = env["app"].state.ctx
+    broken = _COMPILED_ANSWER + "\n5. Statistics: 14, 15"
+
+    class _Stub:
+        async def complete(self, payload):
+            return {
+                "id": "stub",
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {"role": "assistant", "content": broken},
+                        "finish_reason": "stop",
+                    }
+                ],
+            }
+
+        async def start_stream(self, payload):  # must not be used
+            raise AssertionError("a folded turn must not stream upstream")
+
+        async def aclose(self):
+            return None
+
+    original = ctx.upstream
+    ctx.upstream = _Stub()
+    try:
+        response = client.post(
+            "/v1/chat/completions",
+            headers={"Authorization": f"Bearer {env['token']}"},
+            json={
+                "model": "fake-model",
+                "stream": True,
+                "messages": [{"role": "user", "content": "compile the index\n" + broken}],
+            },
+        )
+    finally:
+        ctx.upstream = original
+
+    assert response.status_code == 200
+    assert response.headers["content-type"].startswith("text/event-stream")
+    parts: list[str] = []
+    for line in response.text.splitlines():
+        if not line.startswith("data:"):
+            continue
+        payload = line[5:].strip()
+        if payload == "[DONE]":
+            continue
+        choice = jsonlib.loads(payload)["choices"][0]
+        chunk = (choice.get("delta") or {}).get("content")
+        if chunk:
+            parts.append(chunk)
+    text = "".join(parts)
+    assert text.strip(), "the stream carried no content"
+    _assert_strict(text)
+    assert "575, 76, 77" not in text
+    assert "265, 269, 270" in text
+
+
+def test_replay_stream_keeps_tool_calls():
+    """A folded turn that ends in a tool call must still deliver the call."""
+    import asyncio
+    import json as jsonlib
+
+    from aiolocal.gateway import _replay_stream
+
+    data = {
+        "choices": [
+            {
+                "index": 0,
+                "message": {
+                    "role": "assistant",
+                    "content": "Checking.",
+                    "tool_calls": [
+                        {
+                            "id": "call_1",
+                            "type": "function",
+                            "function": {"name": "read", "arguments": '{"path":"a.txt"}'},
+                        }
+                    ],
+                },
+                "finish_reason": "tool_calls",
+            }
+        ]
+    }
+
+    async def collect() -> list[str]:
+        return [frame async for frame in _replay_stream(data, "req1", "fake-model")]
+
+    frames = asyncio.run(collect())
+    payloads = [
+        jsonlib.loads(f[5:].strip())
+        for f in frames
+        if f.startswith("data:") and f[5:].strip() != "[DONE]"
+    ]
+    content = "".join(
+        (p["choices"][0].get("delta") or {}).get("content", "") for p in payloads
+    )
+    assert content == "Checking."
+    calls = [
+        call
+        for p in payloads
+        for call in ((p["choices"][0].get("delta") or {}).get("tool_calls") or [])
+    ]
+    assert len(calls) == 1
+    assert calls[0]["id"] == "call_1"
+    assert calls[0]["function"]["name"] == "read"
+    assert calls[0]["function"]["arguments"] == '{"path":"a.txt"}'
+    assert payloads[-1]["choices"][0]["finish_reason"] == "tool_calls"
+

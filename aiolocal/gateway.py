@@ -27,7 +27,14 @@ from .memory import treebuild, tree
 from .memory.retrieve import retrieve
 from .memory.text import content_hash, new_id, normalise, truncate_tokens
 from .security import valid_id
-from .tasks import looks_like_bulk_task, looks_like_strict_index
+from .tasks import (
+    _STRICT_LINE_RE,
+    _UNASSIGNED_NAMES,
+    _parse_strict_lines,
+    _topic_key,
+    looks_like_bulk_task,
+    looks_like_strict_index,
+)
 
 router = APIRouter()
 
@@ -676,6 +683,11 @@ def _extract_topics(text: str) -> list[str]:
         if not match:
             continue
         name = match.group("name").strip().strip("*`")
+        # A pasted answer line ("Topic: 1, 2, 3") is an index, not a topic name.
+        # Treating it as one would put the page numbers inside the topic and
+        # corrupt the canonical list the strict fold snaps names onto.
+        if _STRICT_LINE_RE.match(name):
+            continue
         if 2 < len(name) <= 80:
             topics.append(name)
     # De-duplicate while keeping the author's order.
@@ -687,6 +699,129 @@ def _extract_topics(text: str) -> list[str]:
             seen.add(key)
             unique.append(name)
     return unique[:40]
+
+
+_INDEX_REQUEST_HINTS = (
+    "compile",
+    "consolidate",
+    "combine them",
+    "final index",
+    "overall categorisation",
+    "overall categorization",
+    "give me the index",
+    "the finished index",
+)
+
+
+def _pasted_index_lines(text: str) -> int:
+    """Count ``Topic: 1, 2, 3`` lines, i.e. an index the user pasted back."""
+    count = 0
+    for line in text.splitlines()[:4000]:
+        stripped = line.strip().replace("**", "").replace("`", "")
+        stripped = re.sub(r"^[-*\u2022]+\s*", "", stripped)
+        if _STRICT_LINE_RE.match(stripped):
+            count += 1
+    return count
+
+
+def _strict_index_turn(ctx: AppContext, conversation_id: str, user_text: str) -> bool:
+    """True when this turn's answer has to be a strict topic index.
+
+    Two shapes reach here. Either the user pastes an existing index back and asks
+    for the compiled version, or they ask a category question over attached
+    pages. A plain prose question never matches.
+    """
+    if not user_text.strip():
+        return False
+    if _pasted_index_lines(user_text) >= 5:
+        return True
+    low = user_text.lower()
+    topics = _extract_topics(user_text)
+    hinted = any(hint in low for hint in _INDEX_REQUEST_HINTS) and (
+        "topic" in low or "categor" in low
+    )
+    # A plain question asks for neither an index nor a topic list, so it never
+    # reaches the database or the model.
+    if not hinted and not topics:
+        return False
+    document_ids = store.conversation_documents(ctx.db, conversation_id)
+    if not document_ids:
+        return False
+    if looks_like_strict_index(user_text, _bulk_pages(ctx, document_ids), topics):
+        return True
+    return hinted
+
+
+def _fold_strict_index(text: str, *, user_text: str = "", total_pages: int = 0) -> str:
+    """Return a deterministically ordered index, or ``text`` unchanged.
+
+    Models classify reliably and do the bookkeeping badly: they add ``1. ``
+    prefixes, leave a stray page out of order at the end of a long line, and
+    shorten a long topic name. Those are exactly the rules the strict output
+    format states, so they are enforced here instead of being asked for in prose.
+    """
+    pairs = _parse_strict_lines(text)
+    if len(pairs) < 2:
+        return text
+    content_lines = [line for line in text.splitlines() if line.strip()]
+    # Only rewrite an answer that *is* the index. A prose answer that happens to
+    # contain one "Topic: 3" line must pass through untouched.
+    if len(pairs) * 2 < len(content_lines):
+        return text
+
+    def clamp(pages: list[int]) -> list[int]:
+        kept = [p for p in pages if total_pages <= 0 or 1 <= p <= total_pages]
+        return sorted(set(kept))
+
+    canonical = _extract_topics(user_text)
+    if canonical:
+        buckets: dict[str, set[int]] = {topic: set() for topic in canonical}
+        extras: list[tuple[str, set[int]]] = []
+        for name, pages in pairs:
+            clean = name.strip()
+            if clean.lower() in _UNASSIGNED_NAMES:
+                continue
+            key = _topic_key(clean, canonical)
+            if key:
+                buckets[key].update(clamp(pages))
+                continue
+            # A name the user's list does not contain is kept rather than
+            # dropped: losing a real classification is worse than an extra line.
+            for existing, bucket in extras:
+                if existing.lower() == clean.lower():
+                    bucket.update(clamp(pages))
+                    break
+            else:
+                extras.append((clean, set(clamp(pages))))
+        lines = []
+        for topic in canonical:
+            pages = sorted(buckets[topic])
+            listed = ", ".join(str(p) for p in pages) if pages else "None"
+            lines.append(f"{topic}: {listed}")
+        for name, pages in extras:
+            if pages:
+                lines.append(f"{name}: {', '.join(str(p) for p in sorted(pages))}")
+        return "\n".join(lines) + "\n"
+
+    # No canonical list to snap onto: keep the model's own topic order, merge
+    # lines that name the same topic, and normalise the page list on each line.
+    order: list[tuple[str, str]] = []
+    merged: dict[str, set[int]] = {}
+    for name, pages in pairs:
+        clean = name.strip()
+        key = re.sub(r"[^a-z0-9]+", "", clean.lower())
+        if not key or clean.lower() in _UNASSIGNED_NAMES:
+            continue
+        if key not in merged:
+            order.append((clean, key))
+            merged[key] = set()
+        merged[key].update(clamp(pages))
+    if not order:
+        return text
+    out = []
+    for clean, key in order:
+        out.append(f"{clean}: {', '.join(str(p) for p in sorted(merged[key]))}")
+    return "\n".join(out) + "\n"
 
 
 def _maybe_start_task(
@@ -847,6 +982,54 @@ async def _task_stream(
     yield "data: [DONE]\n\n"
 
 
+async def _replay_stream(data: dict, request_id: str, model: str) -> AsyncIterator[str]:
+    """Re-emit a completed response as an OpenAI-compatible SSE stream.
+
+    A folded strict-index turn is answered in one upstream pass, so the client
+    receives the finished text re-framed as a stream. Tool calls are replayed
+    too: a client that asked for a stream must not silently lose them.
+    """
+    created = int(time.time())
+    choices = data.get("choices") or [{}]
+    choice = choices[0] or {}
+    message = choice.get("message") or {}
+    content = str(message.get("content") or "")
+    tool_calls = message.get("tool_calls") or []
+
+    def frame(delta: dict, finish: str | None = None) -> str:
+        body = {
+            "id": f"chatcmpl-{request_id}",
+            "object": "chat.completion.chunk",
+            "created": created,
+            "model": model,
+            "choices": [{"index": 0, "delta": delta, "finish_reason": finish}],
+        }
+        return f"data: {json.dumps(body, ensure_ascii=False)}\n\n"
+
+    yield frame({"role": "assistant"})
+    for start in range(0, len(content), 160):
+        yield frame({"content": content[start : start + 160]})
+    for index, call in enumerate(tool_calls):
+        fn = call.get("function") or {}
+        yield frame(
+            {
+                "tool_calls": [
+                    {
+                        "index": index,
+                        "id": call.get("id") or f"call_{index}",
+                        "type": call.get("type") or "function",
+                        "function": {
+                            "name": fn.get("name") or "",
+                            "arguments": fn.get("arguments") or "",
+                        },
+                    }
+                ]
+            }
+        )
+    yield frame({}, "tool_calls" if tool_calls else "stop")
+    yield "data: [DONE]\n\n"
+
+
 @router.post("/v1/chat/completions")
 async def chat_completions(request: Request):
     ctx: AppContext = request.app.state.ctx
@@ -873,7 +1056,15 @@ async def chat_completions(request: Request):
     payload, conversation_id, request_id, user_msg_id, user_text, _chain, plan = prepared
 
     stream = bool(body.get("stream", False))
-    if stream:
+    # A strict-index turn is answered in one pass and folded before it is sent,
+    # so ordering, de-duplication and exact topic names never depend on the
+    # model following prose instructions. The client still receives a stream.
+    fold = _strict_index_turn(ctx, conversation_id, user_text)
+    total_pages = 0
+    if fold:
+        total_pages = _bulk_pages(ctx, store.conversation_documents(ctx.db, conversation_id))
+
+    if stream and not fold:
         try:
             upstream_resp = await ctx.upstream.start_stream(payload)
         except UpstreamError as exc:
@@ -921,6 +1112,18 @@ async def chat_completions(request: Request):
         content = str(message.get("content") or "")
         tool_calls = message.get("tool_calls") or []
 
+    if fold and content.strip() and not tool_calls:
+        folded = _fold_strict_index(
+            content, user_text=user_text, total_pages=total_pages
+        )
+        if folded != content:
+            content = folded
+            choice = choices[0]
+            message = choice.get("message") or {}
+            message["content"] = content
+            choice["message"] = message
+            data["choices"] = [choice, *choices[1:]]
+
     assistant_id, _ = _archive_assistant(
         ctx,
         conversation_id=conversation_id,
@@ -938,6 +1141,19 @@ async def chat_completions(request: Request):
         assistant_text=content,
     )
     _record_tree_usage(ctx, plan)
+    if stream:
+        # The fold needed the whole answer, so replay it as an SSE stream with
+        # the same framing the client already parses.
+        return StreamingResponse(
+            _replay_stream(data, request_id, str(payload.get("model") or "")),
+            media_type="text/event-stream",
+            headers={
+                **plan_headers(conversation_id, request_id),
+                **_memory_headers(plan),
+                "Cache-Control": "no-cache, no-transform",
+                "X-Accel-Buffering": "no",
+            },
+        )
     return JSONResponse(
         content=data,
         headers={

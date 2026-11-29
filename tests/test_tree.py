@@ -38,6 +38,59 @@ def test_rollup_still_works_after_adding_delete_helpers(tmp_path: Path):
     assert stats["chunks"] == 9
 
 
+def test_reset_rollup_rebuilds_parents_from_reparsed_leaves(tmp_path: Path):
+    """A re-parse updates leaves in place; the old parents must not survive."""
+    db = Database(tmp_path / "tree.db")
+    tree_id = make_tree(db, "document", ref_id="doc-1", count=3)
+    created = tree.rollup(db, tree_id, digest, max_nodes=10)
+    assert len(created) == 1
+    old_root = tree.get_tree(db, tree_id)["root_id"]
+    assert old_root == created[0]
+
+    # Re-parsing overwrites the leaf payload, but the parent keeps the old text
+    # and the leaf stays marked as consumed.
+    tree.append_chunk(db, tree_id, "c0", {"text": "unit 0 about NEW"}, tokens=8)
+    assert tree.get_tree(db, tree_id)["root_id"] == old_root
+
+    assert tree.reset_rollup(db, tree_id) == 1
+    stats = tree.stats(db, tree_id)
+    assert stats["nodes"] == 0
+    assert stats["chunks"] == 3
+    assert tree.get_tree(db, tree_id)["root_id"] is None
+    with db.read() as c:
+        consumed = c.execute(
+            "SELECT COUNT(*) FROM tree_chunks WHERE tree_id=? AND parent_id IS NOT NULL",
+            (tree_id,),
+        ).fetchone()[0]
+    assert consumed == 0
+
+    rebuilt = tree.rollup(db, tree_id, digest, max_nodes=10)
+    assert len(rebuilt) == 1
+    root = tree.get_tree(db, tree_id)["root_id"]
+    with db.read() as c:
+        summary = c.execute(
+            "SELECT summary FROM tree_nodes WHERE id=?", (root,)
+        ).fetchone()[0]
+    assert "unit 0 about NEW" in summary
+    assert "unit 0 about topic0" not in summary
+
+
+def test_reset_rollup_is_a_noop_before_the_first_rollup(tmp_path: Path):
+    db = Database(tmp_path / "tree.db")
+    tree_id = make_tree(db, "document", ref_id="doc-1", count=3)
+    assert tree.reset_rollup(db, tree_id) == 0
+    assert tree.stats(db, tree_id)["chunks"] == 3
+
+
+def test_has_chunks_tells_a_first_parse_from_a_reparse(tmp_path: Path):
+    db = Database(tmp_path / "tree.db")
+    tree_id = make_tree(db, "document", ref_id="doc-1", count=3)
+    assert tree.has_chunks(db, tree_id, ["c0", "c1"]) is True
+    assert tree.has_chunks(db, tree_id, ["c9"]) is False
+    assert tree.has_chunks(db, tree_id, []) is False
+    assert tree.has_chunks(db, "", ["c0"]) is False
+
+
 def test_delete_tree_removes_rows_and_tombstones_the_ref(tmp_path: Path):
     db = Database(tmp_path / "tree.db")
     tree_id = make_tree(db, "chat", ref_id="conv-1", count=3)

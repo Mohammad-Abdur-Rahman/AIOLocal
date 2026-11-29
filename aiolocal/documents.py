@@ -821,6 +821,26 @@ class DocumentAnalyzer:
         self, job: DocumentJob, first: int, last: int, text: str, embed_dim: int
     ) -> None:
         pieces = _split_page_text(text, first, last)
+        tree_id = ""
+        if self.trees is not None:
+            try:
+                tree_id = tree.get_or_create_tree(
+                    self.db,
+                    kind="document",
+                    ref_id=job.summary_id,
+                    title=job.title,
+                )
+                # Re-parsing overwrites these page chunks, so any parent that
+                # already consumed them is stale. Invalidate once before the
+                # batch; the kick below rebuilds parents from the new leaves.
+                if tree.has_chunks(
+                    self.db,
+                    tree_id,
+                    [f"page:{page_no}" for page_no in range(first, last + 1)],
+                ):
+                    tree.reset_rollup(self.db, tree_id)
+            except Exception:
+                tree_id = ""
         with self.db.write() as c:
             prev_summary = ""
             row = c.execute(
@@ -882,16 +902,9 @@ class DocumentAnalyzer:
                     )
                 except Exception:
                     pass
-        if self.trees is not None:
+        if self.trees is not None and tree_id:
             try:
-                self.trees.kick(
-                    tree.get_or_create_tree(
-                        self.db,
-                        kind="document",
-                        ref_id=job.summary_id,
-                        title=job.title,
-                    )
-                )
+                self.trees.kick(tree_id)
             except Exception:
                 pass
 

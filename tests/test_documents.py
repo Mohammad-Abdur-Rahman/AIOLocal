@@ -10,8 +10,8 @@ from pypdf import PdfWriter
 
 from aiolocal.config import Paths, Settings, SettingsStore
 from aiolocal.db import Database
-from aiolocal.documents import DocumentAnalyzer, DocumentError, PageExtract
-from aiolocal.memory import store
+from aiolocal.documents import DocumentAnalyzer, DocumentError, DocumentJob, PageExtract
+from aiolocal.memory import store, tree
 
 
 def make_pdf(path: Path, pages: int = 5) -> Path:
@@ -215,6 +215,71 @@ def test_resume_continues_after_the_last_stored_page(tmp_path: Path, monkeypatch
         ).fetchall()
     assert [r["page_no"] for r in rows] == [1, 2, 3, 4]
     assert rows[1]["text"] == "OLD-2"
+
+
+def test_reparse_invalidates_rolled_up_document_nodes(tmp_path: Path):
+    """Richer page text must reach the tree above the leaf level on a re-parse."""
+    analyzer, db, _ = make_analyzer(tmp_path)
+
+    class RecordingTrees:
+        def __init__(self) -> None:
+            self.kicked: list[str] = []
+
+        def kick(self, tree_id: str) -> None:
+            self.kicked.append(tree_id)
+
+    trees = RecordingTrees()
+    analyzer.trees = trees
+    summary_id = store.insert_summary(
+        db,
+        title="Document: reparse",
+        body="# Document: reparse",
+        topic_slug="documents",
+        kind="document",
+        source="document",
+    )
+    tree_id = tree.get_or_create_tree(
+        db, kind="document", ref_id=summary_id, title="reparse"
+    )
+    for page in (1, 2, 3):
+        tree.append_chunk(
+            db,
+            tree_id,
+            f"page:{page}",
+            {"text": f"old page {page}", "page_no": page},
+        )
+    created = tree.rollup(
+        db, tree_id, lambda degree, texts: "old parent: " + " | ".join(texts)
+    )
+    assert len(created) == 1
+    assert tree.stats(db, tree_id)["nodes"] == 1
+
+    job = DocumentJob(
+        id="job-reparse",
+        filename="reparse.pdf",
+        path=str(tmp_path / "reparse.pdf"),
+        title="reparse",
+        summary_id=summary_id,
+    )
+    analyzer._store_pages(
+        job,
+        1,
+        3,
+        "Page 1: new text one\n\nPage 2: new text two\n\nPage 3: new text three",
+        64,
+    )
+
+    stats = tree.stats(db, tree_id)
+    assert stats["nodes"] == 0
+    assert stats["chunks"] == 3
+    assert tree.get_tree(db, tree_id)["root_id"] is None
+    assert trees.kicked == [tree_id]
+    with db.read() as c:
+        consumed = c.execute(
+            "SELECT COUNT(*) FROM tree_chunks WHERE tree_id=? AND parent_id IS NOT NULL",
+            (tree_id,),
+        ).fetchone()[0]
+    assert consumed == 0
 
 
 def test_cancel_stops_before_the_final_consolidation(tmp_path: Path):

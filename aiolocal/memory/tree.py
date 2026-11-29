@@ -429,6 +429,58 @@ def pending_chunks(db: Database, tree_id: str, limit: int = 300) -> list[Chunk]:
     return [_as_chunk(r) for r in rows]
 
 
+def has_chunks(db: Database, tree_id: str, chunk_keys: list[str]) -> bool:
+    """True when any of ``chunk_keys`` is already stored under this tree.
+
+    Used to tell a first parse from a re-parse: on a first parse there is
+    nothing to invalidate, on a re-parse the existing parents are stale.
+    """
+    keys = [key for key in chunk_keys if key]
+    if not tree_id or not keys:
+        return False
+    marks = ",".join("?" * len(keys))
+    with db.read() as c:
+        row = c.execute(
+            f"""SELECT COUNT(*) FROM tree_chunks
+                WHERE tree_id=? AND chunk_key IN ({marks})""",
+            (tree_id, *keys),
+        ).fetchone()
+    return int(row[0] if row else 0) > 0
+
+
+def reset_rollup(db: Database, tree_id: str) -> int:
+    """Drop generated parents so changed leaves roll up again.
+
+    Re-parsing a document updates its ``page:{n}`` chunks in place, but a
+    parent that already consumed those leaves keeps the old summary, and the
+    leaves stay marked as consumed (``parent_id`` set), so the richer text
+    never reaches the tree above the leaf level. Delete the nodes and their
+    usage rows, release every chunk, and clear the root; the next drain
+    rebuilds the parents from the current leaves.
+
+    Chunks themselves are kept, so ordinals, page provenance and retrieval
+    keys are unchanged. Returns the number of nodes removed.
+    """
+    if not tree_id:
+        return 0
+    with db.write() as c:
+        row = c.execute(
+            "SELECT COUNT(*) FROM tree_nodes WHERE tree_id=?", (tree_id,)
+        ).fetchone()
+        nodes = int(row[0] if row else 0)
+        if nodes <= 0:
+            return 0
+        c.execute("DELETE FROM tree_node_usage WHERE tree_id=?", (tree_id,))
+        c.execute("DELETE FROM tree_nodes WHERE tree_id=?", (tree_id,))
+        c.execute("UPDATE tree_chunks SET parent_id=NULL WHERE tree_id=?", (tree_id,))
+        c.execute(
+            """UPDATE memory_trees SET node_count=0, root_id=NULL, updated_at=?
+               WHERE id=?""",
+            (now_ms(), tree_id),
+        )
+    return nodes
+
+
 # -------------------------------------------------------------------- roll-up
 def _next_group(
     db: Database, tree_id: str

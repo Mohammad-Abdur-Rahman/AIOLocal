@@ -483,6 +483,30 @@ def _is_cover_page(lines: list[Line]) -> bool:
     )
 
 
+def _union_bbox(lines: list[Line], width: float, height: float) -> list[float] | None:
+    """Normalised ``[x0, y0, x1, y1]`` (y measured from the top) for lines.
+
+    The block merge needs a common frame: MinerU reports 0-1 boxes with the
+    origin at the top-left, while pdfium's line boxes use PDF points with the
+    origin at the bottom-left. Converting here keeps every block comparable.
+    """
+    if not lines or width <= 0 or height <= 0:
+        return None
+    x0 = min(line.x0 for line in lines)
+    x1 = max(line.x1 for line in lines)
+    y0 = min(line.y0 for line in lines)
+    y1 = max(line.y1 for line in lines)
+    box = [
+        max(0.0, min(1.0, x0 / width)),
+        max(0.0, min(1.0, 1.0 - y1 / height)),
+        max(0.0, min(1.0, x1 / width)),
+        max(0.0, min(1.0, 1.0 - y0 / height)),
+    ]
+    if box[2] <= box[0] or box[3] <= box[1]:
+        return None
+    return [round(value, 4) for value in box]
+
+
 def blocks_for(layout: PageLayout, running: set[str]) -> list[dict]:
     """Turn a page's lines into typed blocks in reading order."""
     body = [ln for ln in layout.lines if not is_furniture(ln, running, layout)]
@@ -492,7 +516,12 @@ def blocks_for(layout: PageLayout, running: set[str]) -> list[dict]:
     if _is_cover_page(body):
         # No question numbers, tables or headings: a cover page is metadata.
         return [
-            {"kind": "text", "text": line.text, "page_no": layout.page_no}
+            {
+                "kind": "text",
+                "text": line.text,
+                "page_no": layout.page_no,
+                "bbox": _union_bbox([line], layout.width, layout.height),
+            }
             for line in body
         ]
     margin = _question_margin(body)
@@ -510,6 +539,9 @@ def blocks_for(layout: PageLayout, running: set[str]) -> list[dict]:
                     "kind": "table",
                     "rows": [list(row) for row in rows],
                     "page_no": layout.page_no,
+                    "bbox": _union_bbox(
+                        ordered[index : index + span], layout.width, layout.height
+                    ),
                 }
             )
             index += span
@@ -524,6 +556,7 @@ def blocks_for(layout: PageLayout, running: set[str]) -> list[dict]:
                     "number": question,
                     "text": rest,
                     "page_no": layout.page_no,
+                    "bbox": _union_bbox([line], layout.width, layout.height),
                 }
             )
             index += 1
@@ -537,12 +570,20 @@ def blocks_for(layout: PageLayout, running: set[str]) -> list[dict]:
                     "level": 2 if line.size >= median * 1.35 else 3,
                     "text": line.text,
                     "page_no": layout.page_no,
+                    "bbox": _union_bbox([line], layout.width, layout.height),
                 }
             )
             index += 1
             continue
         kind = "equation" if _math_density(line.text) >= 0.12 and len(line.text) < 160 else "text"
-        blocks.append({"kind": kind, "text": line.text, "page_no": layout.page_no})
+        blocks.append(
+            {
+                "kind": kind,
+                "text": line.text,
+                "page_no": layout.page_no,
+                "bbox": _union_bbox([line], layout.width, layout.height),
+            }
+        )
         index += 1
     _filter_question_sequence(blocks)
     if not layout.figure_frame and (
@@ -593,7 +634,13 @@ def render_markdown(blocks: list[dict]) -> str:
             out.append(str(block.get("text") or ""))
         elif kind == "figure":
             area = float(block.get("area") or 0)
-            out.append(f"> Figure on this page (vector drawing, {area:.0%} of the page).")
+            caption = str(block.get("caption") or "").strip()
+            if caption:
+                # A layout parser or a vision pass already described the region;
+                # the description is the useful part, not its size.
+                out.append(f"> Figure: {caption}")
+            else:
+                out.append(f"> Figure on this page (vector drawing, {area:.0%} of the page).")
     return "\n\n".join(part for part in out if part.strip())
 
 
@@ -703,6 +750,23 @@ def _grid_to_rows(grid) -> list[list[str]]:
 
 
 def _docling_items(data: dict) -> list[dict]:
+    sizes: dict[int, tuple[float, float]] = {}
+    for page in data.get("pages") or []:
+        if not isinstance(page, dict):
+            continue
+        try:
+            page_no = int(page.get("page_no") or 0)
+        except (TypeError, ValueError):
+            continue
+        size = page.get("size") if isinstance(page.get("size"), dict) else {}
+        try:
+            width = float(size.get("width") or 0)
+            height = float(size.get("height") or 0)
+        except (TypeError, ValueError):
+            continue
+        if page_no > 0 and width > 0 and height > 0:
+            sizes[page_no] = (width, height)
+
     items: list[dict] = []
     for key in ("texts", "tables", "pictures", "key_value_items", "form_items"):
         for item in data.get(key) or []:
@@ -725,6 +789,7 @@ def _docling_items(data: dict) -> list[dict]:
             except (TypeError, ValueError):
                 top, left = 0.0, 0.0
             origin = str(ref.get("coord_origin") or data.get("origin") or "").upper()
+            top_origin = "TOPLEFT" in origin
             label = str(item.get("label") or key[:-1])
             text = item.get("text") or item.get("orig") or ""
             rows = _grid_to_rows((item.get("data") or {}).get("grid")) if key == "tables" else []
@@ -736,11 +801,40 @@ def _docling_items(data: dict) -> list[dict]:
                     "rows": rows,
                     "top": top,
                     "left": left,
-                    "top_origin": "TOPLEFT" in origin,
+                    "top_origin": top_origin,
+                    "bbox": _docling_bbox(bbox, sizes.get(page_no), top_origin),
                     "level": item.get("level") or 0,
                 }
             )
     return items
+
+
+def _docling_bbox(
+    bbox: dict, size: tuple[float, float] | None, top_origin: bool
+) -> list[float] | None:
+    """Normalise a Docling provenance box to ``[x0, y0, x1, y1]`` from the top."""
+    if not size or not bbox:
+        return None
+    width, height = size
+    try:
+        left = float(bbox.get("l", bbox.get("left", 0)))
+        right = float(bbox.get("r", bbox.get("right", 0)))
+        top = float(bbox.get("t", bbox.get("top", 0)))
+        bottom = float(bbox.get("b", bbox.get("bottom", 0)))
+    except (TypeError, ValueError):
+        return None
+    if right <= left or top == bottom:
+        return None
+    if top_origin:
+        y0, y1 = top / height, bottom / height
+    else:
+        # PDF points: ``t`` is the top edge measured from the bottom.
+        y0, y1 = 1.0 - top / height, 1.0 - bottom / height
+    y0, y1 = min(y0, y1), max(y0, y1)
+    box = [left / width, y0, right / width, y1]
+    if not all(0.0 <= value <= 1.0 for value in box) or box[2] <= box[0] or box[3] <= box[1]:
+        return None
+    return [round(value, 4) for value in box]
 
 
 def parse_docling_json(data: dict) -> dict[int, PageResult] | None:
@@ -768,20 +862,32 @@ def parse_docling_json(data: dict) -> dict[int, PageResult] | None:
         blocks: list[dict] = []
         for item in page_items:
             label = item["label"].lower()
+            box = {"bbox": item["bbox"]} if item.get("bbox") else {}
             if label in ("section_header", "title"):
                 blocks.append(
-                    {"kind": "heading", "level": 2 + int(item.get("level") or 0), "text": item["text"]}
+                    {
+                        "kind": "heading",
+                        "level": 2 + int(item.get("level") or 0),
+                        "text": item["text"],
+                        **box,
+                    }
                 )
             elif label == "table":
                 rows = item["rows"]
-                blocks.append({"kind": "table", "rows": rows} if rows else {"kind": "text", "text": item["text"]})
+                blocks.append(
+                    {"kind": "table", "rows": rows, **box}
+                    if rows
+                    else {"kind": "text", "text": item["text"], **box}
+                )
             elif label in ("picture", "figure", "chart"):
-                blocks.append({"kind": "figure", "area": 0.0, "caption": item["text"]})
+                blocks.append(
+                    {"kind": "figure", "area": 0.0, "caption": item["text"], **box}
+                )
             elif label in ("formula", "equation"):
-                blocks.append({"kind": "equation", "text": item["text"]})
+                blocks.append({"kind": "equation", "text": item["text"], **box})
             else:
                 if item["text"].strip():
-                    blocks.append({"kind": "text", "text": item["text"]})
+                    blocks.append({"kind": "text", "text": item["text"], **box})
         markdown = render_markdown(blocks)
         results[page_no] = PageResult(
             page_no=page_no,
@@ -1209,18 +1315,164 @@ def mineru_pages(path: str, executable: str) -> dict[int, PageResult] | None:
 
 
 # -------------------------------------------------------------------- choosing
+def _norm_block_text(text: object) -> str:
+    return re.sub(r"[^a-z0-9]+", "", str(text or "").lower())
+
+
+def _block_text(block: dict) -> str:
+    """All text a block carries, for duplicate detection."""
+    if block.get("kind") == "table":
+        return " ".join(" ".join(str(cell) for cell in row) for row in block.get("rows") or [])
+    return str(block.get("text") or block.get("caption") or "")
+
+
+def _overlap_ratio(bbox: list[float], regions: list[list[float]]) -> float:
+    """Share of ``bbox``'s area covered by the union of ``regions``."""
+    x0, y0, x1, y1 = bbox
+    area = max(0.0, x1 - x0) * max(0.0, y1 - y0)
+    if area <= 0:
+        return 0.0
+    covered = 0.0
+    for rx0, ry0, rx1, ry1 in regions:
+        width = min(x1, rx1) - max(x0, rx0)
+        height = min(y1, ry1) - max(y0, ry0)
+        if width > 0 and height > 0:
+            covered += width * height
+    return min(1.0, covered / area)
+
+
+def _merge_page(base: PageResult, page: PageResult) -> PageResult | None:
+    """Union two parsers' blocks for one page, keeping the richer region.
+
+    A whole-page swap cannot express the real case: the native text layer is
+    exact but blind to a diagram, while the layout parser describes the diagram
+    in a dozen words and would lose on character count. So structured blocks
+    (table, figure, equation) always come from the layout parser, and body text
+    stays native unless the native layer is empty (a scan).
+
+    Returns ``None`` when the layout parser carries no boxes, so the caller can
+    fall back to the old whole-page heuristic.
+    """
+    external_blocks = [b for b in page.blocks if b.get("bbox")]
+    if not external_blocks:
+        return None
+    native_blocks = [b for b in base.blocks if b.get("bbox")]
+    if not native_blocks:
+        # Nothing to merge against: a page with no native text has only a
+        # figure placeholder, so the layout parser's structured page is
+        # strictly richer. A text-only native page must not be replaced by a
+        # sparse external one, so that case still uses the char heuristic.
+        if any(b.get("kind") in ("table", "figure", "equation") for b in external_blocks):
+            flags = {**base.flags, **page.flags}
+            return PageResult(
+                page_no=page.page_no,
+                markdown=render_markdown(page.blocks),
+                source=page.source,
+                blocks=list(page.blocks),
+                flags=flags,
+            )
+        return None
+
+    native_text = _norm_block_text(" ".join(_block_text(b) for b in base.blocks))
+    external_text = "".join(_norm_block_text(_block_text(b)) for b in page.blocks)
+    native_has_text = any(b.get("kind") in ("text", "question") for b in native_blocks)
+
+    merged: list[dict] = []
+    occupied: list[list[float]] = []
+    contributed_native = False
+    contributed_external = False
+
+    for block in page.blocks:
+        kind = block.get("kind")
+        bbox = block.get("bbox")
+        if kind in ("table", "figure", "equation"):
+            merged.append(block)
+            contributed_external = True
+            if bbox:
+                occupied.append(bbox)
+            continue
+        if not bbox:
+            continue
+        # Body text is native's job: it has every line exactly as printed. The
+        # layout parser is used for text only when the page has no text layer
+        # (a scan), or for a heading the native pass did not find.
+        if kind in ("text", "question") and native_has_text:
+            continue
+        if kind == "heading" and _norm_block_text(_block_text(block)) in native_text:
+            continue
+        if _overlap_ratio(bbox, occupied) >= 0.5:
+            continue
+        merged.append(block)
+        contributed_external = True
+
+    for block in native_blocks:
+        bbox = block["bbox"]
+        # A native block inside a table/figure region is already represented by
+        # the layout parser's structured block; keeping both would print the
+        # table's cells twice.
+        if _overlap_ratio(bbox, occupied) >= 0.5:
+            continue
+        text = _norm_block_text(_block_text(block))
+        if text and text in external_text:
+            continue
+        merged.append(block)
+        contributed_native = True
+
+    if not merged:
+        return None
+
+    merged.sort(key=lambda b: (b["bbox"][1], b["bbox"][0]) if b.get("bbox") else (1.0, 1.0))
+    kinds = [str(b.get("kind")) for b in merged]
+    flags = dict(base.flags)
+    for key, value in page.flags.items():
+        flags.setdefault(key, value)
+    flags.update(
+        {
+            "tables": kinds.count("table"),
+            "equations": kinds.count("equation"),
+            "figures": kinds.count("figure"),
+            "headings": kinds.count("heading"),
+            "lines": len(merged),
+        }
+    )
+    if contributed_native and contributed_external:
+        source = "hybrid"
+    elif contributed_external:
+        source = page.source
+    else:
+        source = base.source
+    return PageResult(
+        page_no=base.page_no,
+        markdown=render_markdown(merged),
+        source=source,
+        blocks=merged,
+        flags=flags,
+    )
+
+
 def merge_pages(
     native: dict[int, PageResult], external: dict[int, PageResult] | None
 ) -> dict[int, PageResult]:
-    """Use the external parser where it is clearly richer, native elsewhere."""
+    """Merge per page: structured blocks from the layout parser, text native."""
     if not external:
         return native
     merged = dict(native)
     for page_no, page in external.items():
         base = native.get(page_no)
         if base is None:
-            merged[page_no] = page
+            merged[page_no] = PageResult(
+                page_no=page.page_no,
+                markdown=render_markdown(page.blocks) or page.markdown,
+                source=page.source,
+                blocks=list(page.blocks),
+                flags=dict(page.flags),
+            )
             continue
+        combined = _merge_page(base, page)
+        if combined is not None:
+            merged[page_no] = combined
+            continue
+        # No boxes from one side: fall back to the character-count heuristic.
         structured = any(b.get("kind") in ("table", "figure") for b in page.blocks)
         if page.chars >= base.chars * 1.1 or (structured and page.chars >= base.chars * 0.8):
             page.flags = {**base.flags, **page.flags}

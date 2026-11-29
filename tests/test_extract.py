@@ -203,6 +203,11 @@ def test_render_markdown_figure():
     assert "Figure on this page" in md
 
 
+def test_render_markdown_uses_a_figure_caption_when_present():
+    blocks = [{"kind": "figure", "area": 0.12, "caption": "Parabola opening upwards"}]
+    assert render_markdown(blocks) == "> Figure: Parabola opening upwards"
+
+
 # ----------------------------------------------------------- needs_vision
 
 
@@ -470,6 +475,151 @@ def test_merge_pages_prefers_external_when_richer():
     merged = merge_pages(native, external)
     assert merged[1].source == "docling"  # richer
     assert merged[2].source == "native"  # external not richer
+
+
+# --------------------------------------------------------------- block merging
+
+
+def _native_page(blocks):
+    return PageResult(
+        page_no=1, markdown=render_markdown(blocks), source="native", blocks=blocks
+    )
+
+
+def test_merge_keeps_native_text_and_takes_the_external_diagram():
+    """The real failure: a diagram described in twelve words lost on char count."""
+    native = _native_page(
+        [
+            {"kind": "text", "text": "The graph shows y = x^2.", "bbox": [0.1, 0.1, 0.9, 0.2]},
+            {"kind": "figure", "area": 0.35},
+        ]
+    )
+    external = PageResult(
+        page_no=1,
+        markdown="> Figure",
+        source="mineru",
+        blocks=[
+            {
+                "kind": "figure",
+                "area": 0.35,
+                "caption": "Parabola opening upwards",
+                "bbox": [0.2, 0.3, 0.8, 0.7],
+            }
+        ],
+    )
+    merged = merge_pages({1: native}, {1: external})[1]
+    assert merged.source == "hybrid"
+    kinds = [b["kind"] for b in merged.blocks]
+    assert kinds.count("figure") == 1
+    assert merged.blocks[0]["text"] == "The graph shows y = x^2."
+    assert any(b.get("caption") == "Parabola opening upwards" for b in merged.blocks)
+
+
+def test_merge_prefers_the_external_page_when_native_has_only_a_figure():
+    """A native page with a diagram and no text must not lose the description."""
+    native = PageResult(
+        page_no=1,
+        markdown="> Figure on this page (vector drawing, 35% of the page).",
+        source="native",
+        blocks=[{"kind": "figure", "area": 0.35}],
+    )
+    external = PageResult(
+        page_no=1,
+        markdown="> Figure",
+        source="mineru",
+        blocks=[
+            {
+                "kind": "figure",
+                "area": 0.35,
+                "caption": "Parabola opening upwards",
+                "bbox": [0.2, 0.3, 0.8, 0.7],
+            }
+        ],
+    )
+    merged = merge_pages({1: native}, {1: external})[1]
+    assert merged.source == "mineru"
+    assert "Parabola opening upwards" in merged.markdown
+
+
+def test_merge_drops_native_cells_inside_an_external_table():
+    native = _native_page(
+        [
+            {"kind": "text", "text": "A 1", "bbox": [0.1, 0.2, 0.5, 0.28]},
+            {"kind": "text", "text": "B 2", "bbox": [0.1, 0.28, 0.5, 0.36]},
+            {"kind": "text", "text": "Body text below the table.", "bbox": [0.1, 0.6, 0.9, 0.7]},
+        ]
+    )
+    external = PageResult(
+        page_no=1,
+        markdown="| A | 1 |",
+        source="mineru",
+        blocks=[
+            {
+                "kind": "table",
+                "rows": [["A", "1"], ["B", "2"]],
+                "bbox": [0.1, 0.18, 0.5, 0.38],
+            }
+        ],
+    )
+    merged = merge_pages({1: native}, {1: external})[1]
+    kinds = [b["kind"] for b in merged.blocks]
+    assert kinds.count("table") == 1
+    assert "A 1" not in merged.markdown
+    assert "B 2" not in merged.markdown
+    assert "Body text below the table." in merged.markdown
+
+
+def test_merge_uses_external_text_when_the_native_layer_is_empty():
+    """A scanned page has drawings but no text blocks: take the OCR text."""
+    native = PageResult(page_no=1, markdown="", source="native", blocks=[])
+    external = PageResult(
+        page_no=1,
+        markdown="Scanned paragraph",
+        source="mineru",
+        blocks=[{"kind": "text", "text": "Scanned paragraph", "bbox": [0.1, 0.1, 0.9, 0.3]}],
+    )
+    merged = merge_pages({1: native}, {1: external})[1]
+    assert merged.source == "mineru"
+    assert "Scanned paragraph" in merged.markdown
+
+
+def test_merge_falls_back_when_the_external_parser_has_no_boxes():
+    """Docling output without page sizes still uses the old char heuristic."""
+    native = PageResult(page_no=1, markdown="short", source="native", blocks=[])
+    external = PageResult(
+        page_no=1,
+        markdown="x" * 1000,
+        source="docling",
+        blocks=[{"kind": "text", "text": "x" * 1000}],
+    )
+    merged = merge_pages({1: native}, {1: external})[1]
+    assert merged.source == "docling"
+
+
+def test_merge_does_not_duplicate_text_both_parsers_found():
+    native = _native_page(
+        [{"kind": "text", "text": "Same paragraph.", "bbox": [0.1, 0.1, 0.9, 0.2]}]
+    )
+    external = PageResult(
+        page_no=1,
+        markdown="Same paragraph.",
+        source="mineru",
+        blocks=[{"kind": "text", "text": "Same paragraph.", "bbox": [0.1, 0.1, 0.9, 0.2]}],
+    )
+    merged = merge_pages({1: native}, {1: external})[1]
+    assert merged.markdown.count("Same paragraph.") == 1
+
+
+def test_docling_bbox_is_normalised_from_pdf_points():
+    from aiolocal.extract import _docling_bbox
+
+    # BOTTOMLEFT origin: t=700 is near the top of a 800pt page.
+    box = _docling_bbox({"l": 100, "r": 300, "t": 700, "b": 680}, (500.0, 800.0), False)
+    assert box == [0.2, 0.125, 0.6, 0.15]
+    # TOPLEFT origin: t is already measured from the top.
+    box = _docling_bbox({"l": 50, "r": 100, "t": 80, "b": 100}, (500.0, 800.0), True)
+    assert box == [0.1, 0.1, 0.2, 0.125]
+    assert _docling_bbox({"l": 0, "r": 0, "t": 0, "b": 0}, (500.0, 800.0), True) is None
 
 
 # ----------------------------------------------------------- real PDF integration

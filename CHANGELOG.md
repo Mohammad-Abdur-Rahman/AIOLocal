@@ -6,6 +6,41 @@ All notable changes to AIO Local are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.4.2] - 2026-11-30
+
+Unified tool checklist, REA over MCP, a real MinerU adapter, and a block-level
+parser merge. Upgrade from 0.4.1 keeps the same data folder; the database schema
+moves to v7 and adds `conversation_tools`.
+
+### Added
+
+- **Session tools checklist.** A compact panel in the Code view lists six tool
+  groups (Coding, Reverse engineering, Web search, Memory, Documents, Image
+  generation) with one checkbox each. A group can be on or off per OpenCode
+  session. Off groups keep their tools in the catalog and a call returns one
+  readable sentence, so the model can adapt instead of losing the tool.
+  `GET`/`POST /api/v1/tools/state` back the panel; state lives in the new
+  `conversation_tools` table and is removed when its conversation is deleted.
+- **REA over native MCP.** `opencode.json` gains `mcp.servers.rea` with the
+  portable Node/npx command and `GHIDRA_INSTALL_DIR` +
+  `REA_MCP_TOOL_FAMILIES`, so OpenCode's coding tools can call REA directly.
+  REA tool families are now a setting.
+- **AIO OpenCode plugin.** A local plugin directory is written next to
+  `opencode.json` and enforces the checklist through `execute.before`, taking
+  the AIO base URL from its options so a non-default port works, reading the
+  AIO conversation id from session metadata, and failing open if the lookup
+  breaks.
+
+### Changed
+
+- MinerU now calls the stateless `mineru-kit … -f zip` parser and reads
+  `middle_json.json` (with a `content_list` fallback) instead of the doclib
+  client.
+- Parsers merge per block by bbox overlap and keep per-block provenance, so a
+  short diagram description can win over plain text on the same region.
+- Re-parsing a document invalidates its stale rolled-up parents and rebuilds
+  them from the new leaves.
+
 ## [0.4.1] - 2026-11-28
 
 Security hardening. No new model or external service is required; upgrade from

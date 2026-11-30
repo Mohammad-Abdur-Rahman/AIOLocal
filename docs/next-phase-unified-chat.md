@@ -1,8 +1,11 @@
 # Next phase — unified tool-calling chat (v2, source-verified)
 
-Status: **plan only, nothing implemented.** Every claim below was checked against
-the actual sources on this machine; the evidence is cited inline as
-`file:line`. Anything not backed by a citation is marked **unverified**.
+Status: **partially implemented.** P0-1 through P0-4 are in the tree and
+covered by tests. The checklist, its API and the OpenCode plugin exist, but
+`hard_off` catalog removal and the unified AIO↔OpenCode chat turn are still
+ahead. Every claim below was checked against the actual sources on this
+machine; the evidence is cited inline as `file:line`. Anything not backed by a
+citation is marked **unverified**.
 
 Supersedes v1 of this document. Two v1 assumptions were wrong and are corrected
 here:
@@ -36,7 +39,7 @@ here:
 | A `resource:"*"` + `deny` rule **removes** the tool from the catalog | `core/src/tool.ts:500-506` (`whollyDisabled`), `:325-333` (snapshot filter) |
 | `execute.before` can reject one call with a friendly error | `plugin/src/effect/tool.ts:44-60` (`ToolFailures`), `plugin/src/promise/adapter.ts:265-297` |
 | MCP tool action name is `namespace_tool`, dots → underscores | `core/src/tool/mcp.ts:23-25`; `core/src/tool/runtime.ts:300-305` |
-| A local plugin must be a **directory**, watched, `<dir>/server` or `<dir>/index` | `core/src/config/plugin/source.ts:151-160` (rejects a file path); `plugin/src/host.ts:56-58` |
+| A local plugin is a **directory** with a `package.json` (`name` + `exports`) or conventional `<dir>/server` / `<dir>/index` | `core/src/config/plugin/source.ts:151-160` (rejects a file path); `plugin/src/host.ts:25-64` (`resolve` uses `exports` subpaths) |
 | Plugin module shape: default export `{id, effect}` or `{id, setup}` | `core/src/plugin/module.ts:81-94` |
 | `websearch: false` in config **hides** the tool | `core/src/config/plugin/websearch.ts:13-16`; `core/src/session/context.ts:164,180`; `core/src/tool/model-policy.ts:16` |
 | OpenCode's own websearch is provider-plugin based, and `websearch_disabled` is an HTTP 400 | `core/src/tool/plugin/websearch.ts`; `server/src/handlers/websearch.ts:37-38` |
@@ -170,30 +173,35 @@ OpenCode. Three states per group, stored per conversation:
 | State | Mechanism | Model sees |
 | --- | --- | --- |
 | `on` | no rule | tool in catalog, call works |
-| `soft_off` | `execute.before` hook rejects with `Tool.Error("… is turned off in AIO Local. Enable it in the Tools panel.")` | tool in catalog, call returns a friendly message |
-| `hard_off` | deny rule `{action, resource:"*", effect:"deny"}` | tool absent from catalog |
+| `soft_off` | `execute.before` hook throws a plain `Error`; OpenCode turns it into `Tool.Error` | tool in catalog, call returns a friendly message |
+| `hard_off` | intended: deny rule `{action, resource:"*", effect:"deny"}` | intended: tool absent from catalog. **Not implemented**; the plugin refuses it like `soft_off` until the conversation-to-session permission bridge exists. |
 
-Default: everything `on` except `bash`/`edit` (`ask` by OpenCode's own agent
-policy) and `websearch` (`soft_off` unless the AIO setting is on).
+Default: every group `on` except `websearch` (`soft_off`). `bash`/`edit` do not
+need a checklist state: OpenCode's own agent policy already asks before a write
+or a command, and the checklist only models what the user can switch off.
 
 - `soft_off` is what the user asked for search: **OpenCode is never told search
   is off**, it just gets a clean refusal text. This is why `websearch: false`
   must **not** be written to the OpenCode config (§0, and §4).
 - `hard_off` exists because some users genuinely want the tool gone; it is the
-  only state that shrinks the catalog.
-- Rules are applied with `PATCH /api/session/:id {permissions}` — live, no
-  restart, per conversation. The AIO conversation id is stored in the session's
-  `metadata` so a reload re-applies the right set.
+  only state that would shrink the catalog. Today it is a documented promise,
+  not behaviour.
+- The permission bridge that would apply `hard_off` live is
+  `PATCH /api/session/:id {permissions}`. The AIO conversation id can be stored
+  in the session's `metadata` (`aio_conversation`); until that bridge exists the
+  plugin falls back to the OpenCode session id, which is also what the Code
+  view panel uses.
 
-**Storage.** A `conversation_tools` table: `(conversation_id, group, state,
-updated_at)`. Written by `POST /api/v1/tools/state`, read by the gateway before
-each turn.
+**Storage.** A `conversation_tools` table: `(conversation_id, group_name, state,
+updated_at)`. Written by `POST /api/v1/tools/state`, read by the plugin. Absent
+rows mean the group default.
 
-**UI (no clutter).** One collapsed row under the composer: `Tools · 4 of 6
-groups`. Expanding it shows the existing card style from `renderCode`
-(`app.js:2437`) and `renderReverseTools` (`app.js:2615`): a group header with a
-tri-state checkbox, and per-tool rows only when the group is expanded. Counts,
-not badges, on the collapsed state.
+**UI (no clutter).** The Code view has one compact **Session tools** card under
+the embedded OpenCode frame. Its header shows `N of 6 groups on`; the card lists
+one checkbox row per group with a one-line description. A checkbox maps to
+`on` / `soft_off`. Tool names are matched by glob patterns in `tools.py`, and
+the most specific pattern wins, so `document_read` belongs to Documents rather
+than Coding.
 
 ---
 
@@ -210,45 +218,61 @@ disabling must not inform OpenCode.
   (`server/src/handlers/websearch.ts:37-38`). We do **not** set
   `websearch: false`; that hides the tool and would be "telling OpenCode".
 - Instead the AIO plugin (§5) registers `execute.before` for `websearch`
-  (and any `*_search` MCP action) and, when the AIO switch is off, throws a
-  `Tool.Error` with: *"Web search is turned off in AIO Local. Turn it on in the
-  Tools panel to search."* The model sees a normal tool error and can adapt.
-- When the switch is on, the AIO plugin calls AIO's
-  `POST /api/v1/web/search` with the local token, so both surfaces share one
-  engine, one rate limit and one safety policy. If OpenCode has no provider
-  configured, the AIO plugin supplies the results directly.
+  (and any `*_search` action) and, when the checklist says search is off,
+  throws a plain `Error` with: *"Web search is turned off in AIO Local. Turn it
+  on in the Tools panel to search."* OpenCode turns it into a normal tool error,
+  so the model can adapt.
+- When the switch is on, OpenCode keeps using its own configured websearch
+  provider. Sharing AIO's engine (calling `POST /api/v1/web/search` with the
+  local token) is still **not implemented**; today the two switches are
+  independent, and the AIO switch governs AIO chat while the Tools panel
+  governs the OpenCode session.
 
 ---
 
 ## 5. The AIO OpenCode plugin
 
 A small local plugin directory, written by `CodeWorkspace.write_config()` next to
-`opencode.json`, then referenced from `plugins: [ "<abs path>" ]`.
+`opencode.json`, then referenced from a `plugins` entry with options.
 
-Shape (verified against `core/src/plugin/module.ts:81-94` and
-`plugin/src/host.ts:56-58`):
+Shape (verified against `core/src/plugin/module.ts:168-186` and
+`plugin/src/host.ts:25-64`):
 
 ```
-%LOCALAPPDATA%\AIOLocal\config\opencode-plugin\
-  package.json     { "name": "aio-tools", "type": "module", "version": "1.0.0" }
-  index.js         export default { id: "aio.tools", setup(ctx) { … } }
+%LOCALAPPDATA%\AIOLocal\config\aio-plugin\
+  package.json     { "name": "aio-tools", "type": "module", "version": "1.0.0",
+                     "exports": { "./server": "./server.js" } }
+  server.js        export default { id: "aio.tools", async setup(ctx) { … } }
 ```
+
+`opencode.json` references it as an object, not a bare path:
+
+```json
+"plugins": [
+  { "package": "<abs path to aio-plugin>",
+    "options": { "apiKey": "<aio token>", "baseUrl": "http://127.0.0.1:<aio port>" } }
+]
+```
+
+The base URL must be passed because AIO may pick a port other than 7317.
 
 `setup(ctx)` uses only verified hooks:
 
-- `ctx.tool.hook("execute.before", …)` — enforce `soft_off`, and inject the
-  friendly search refusal (§4). Rejecting with `Tool.Error` fails one call only
-  (`plugin/src/effect/tool.ts:44-60`).
-- `ctx.tool.transform(editor => …)` — optional; can hide tools per conversation
-  without touching global config.
-- `ctx.session.hook("…")` — **unverified** which session events exist; check
-  `plugin/src/effect/session.ts:214-222` before relying on any of them. The
-  known ones are `experimental.model.resolve`, `model.request`, `http.*`,
-  `experimental.ws.*`, `experimental.idle`.
+- `ctx.tool.hook("execute.before", …)` — resolves the conversation's tool
+  state and throws `new Error(message)` when a group is `soft_off` (or
+  `hard_off`). The promise adapter wraps any thrown error as `Tool.Error`
+  (`plugin/src/promise/adapter.ts:265-297,731-734`); `ctx.tool.Error` does not
+  exist.
+- `ctx.session.get({ sessionID })` — reads `metadata.aio_conversation` when
+  present and falls back to the session id. The input is an object
+  (`plugin/src/promise/adapter.ts:679`, `protocol/src/groups/session.ts:237`).
+- No `ctx.tool.transform`: `hard_off` would need it, and it is deferred.
 
 The plugin reads the current checklist from AIO over loopback
-(`GET /api/v1/tools/state?conversation=…`) and caches it for a few seconds. It
-never writes AIO state; the panel does.
+(`GET /api/v1/tools/state?conversation=…`) with the `X-AIO-Token` header and
+caches the answer for a few seconds. It never writes AIO state; the panel does.
+A lookup failure fails open (the tool runs), so a checklist problem cannot
+block work.
 
 **MCP.** `opencode.json` gains:
 
@@ -273,6 +297,11 @@ the existing file watcher — no restart.
 
 Goal: diagrams, tables and structure accurate; every individual text run
 inspectable; tree memory unaffected in shape.
+
+**Implemented today:** the default `native` parser, Docling JSON, the MinerU
+`zip`/`middle_json` adapter, and a per-block merge with bbox IOU and
+`source`/`confidence` provenance. VGSP (the delta-vision crop → VLM step) is
+**not implemented** and remains opt-in work; `native` stays the default.
 
 Per page:
 
@@ -328,20 +357,16 @@ rollup fan-out 3 (`tree.py:485+`). Required changes:
 
 ## 8. Rollout
 
-1. **P0-1** strict-index fold in the chat path + fixture test on the real
-   17-line answer (regression: sorting, dedupe, exact names, no prefixes).
-2. **P0-2** MinerU `mineru-kit … -f zip`; unit test the zip reader with a
-   synthetic archive.
-3. **P0-3** block-level merge; golden test comparing native/Docling/MinerU on
-   one diagram-heavy page.
-4. **P0-4** node invalidation on re-parse; test that a second parse keeps
-   `leaf_count` and regenerates roots.
-5. AIO plugin + MCP config in `write_config()`; E2E: coding turn calls
-   `read_file`, then an REA tool, then `websearch` with the switch off and
-   receives the friendly message.
-6. Checklist table + panel; E2E toggling `soft_off` mid-conversation without
-   restarting OpenCode.
-7. VGSP pipeline behind `parser = "vgsp"`; keep `native` as default until the
-   golden pages pass.
+1. **P0-1** strict-index fold in the chat path + fixture test — **done**.
+2. **P0-2** MinerU `mineru-kit … -f zip`; zip reader test — **done**.
+3. **P0-3** block-level merge; provenance — **done**.
+4. **P0-4** node invalidation on re-parse — **done**.
+5. AIO plugin + MCP config in `write_config()` — **done for the checklist**.
+   The unified chat turn that delegates to OpenCode and the end-to-end
+   `read` → REA → refused `websearch` test are **not done**.
+6. Checklist table + Code-view panel — **done** (toggle and reload work; a
+   live OpenCode E2E test is still missing).
+7. VGSP pipeline behind `parser = "vgsp"` — **not started**; `native` remains
+   the default until the golden pages pass.
 
 Author: Mohammad Abdur Rahman. No push, tag or release until asked.

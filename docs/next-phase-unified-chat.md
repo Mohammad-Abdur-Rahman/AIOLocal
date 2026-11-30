@@ -30,7 +30,7 @@ here:
 | `mineru parse` defaults to the first 10 pages and prints text | README:154 ("defaults to the first 10 PDF pages"), `mineru/cli/commands/parse.py:79-101` |
 | `mineru-kit parse` is the stateless batch parser | `pyproject.toml` → `mineru-kit = mineru.kit.main:main`; `mineru/kit/commands/parse.py:32-50` (`-o` required, `-p/--pages`, `-f markdown\|middle_json\|zip`) |
 | `content_list.json` only exists in the `zip` artifact | `mineru/parser/base.py:80-97` writes `markdown.md`, `middle_json.json`, `structured_content.json` + assets; renderer is `mineru/render/content_list.py` |
-| AIO's MinerU call is **wrong** | `aiolocal/extract.py:918-920` invokes `mineru parse … --output <dir>` which is the doclib client path |
+| AIO's MinerU call was **wrong** and is now fixed | was `aiolocal/extract.py:918-920` invoking the doclib client; now calls `mineru-kit … -f zip` and reads `middle_json` with a `content_list` fallback |
 | MCP servers are configured as `mcp.servers.<name>` | `schema/src/config/mcp.ts:14-19`; `schema/src/mcp.ts:26-35` (`LocalConfig`: `type`, `command[]`, `cwd?`, `environment?`, `disabled?`, `codemode?`) |
 | Config file changes are picked up live (no restart) | `core/src/config/plugin/source.ts:46-73` watches configured sources; `core/src/plugin/supervisor.ts:124-166` reloads |
 | Config **cannot** be patched over HTTP except `shell` | `schema/src/config.ts:123-126` (`Patch = { shell }`); `protocol/src/groups/config.ts:35-44` |
@@ -331,7 +331,12 @@ Per page:
 - `document.block(doc_id, n, block_id)` → exact text of one run (native box) or
   one crop description (vision), never a re-summary.
 
-All three read the same `document_pages` rows the tree is built from, so
+**Status.** Only `GET /api/v1/documents/{id}/pages` exists today: it returns
+stored page text, not blocks. The three calls above need the per-block payload
+that step 7 (§7, item 2) describes; until it is stored, the model can read a
+whole page but cannot address one text run inside it.
+
+All three would read the same `document_pages` rows the tree is built from, so
 inspection and memory cannot disagree.
 
 **Cost control.** Steps 3-5 run only on pages that `needs_vision`

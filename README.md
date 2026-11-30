@@ -106,7 +106,8 @@ listed just as plainly.
 | Windows build (PyInstaller onedir) and Linux source build | ✅ |
 | Independent Knowledge library (separate DB, FTS5 + vectors, nested folders, automatic routing, inbox, opt-in per message) | ✅ |
 | Code workspace (OpenCode lifecycle + workspace preview) | ✅ |
-| Reverse engineering (REA MCP stdio client, tool console, lifecycle) | ✅ |
+| Session tools checklist: six tool groups (coding, REA, web search, memory, documents, images) switched per OpenCode session, with a readable refusal instead of a hidden tool | ✅ |
+| Reverse engineering (REA MCP stdio client, tool console, lifecycle; also exposed to OpenCode as a native MCP server) | ✅ |
 | Embedded GIMP dock (Win32 host + embed + external fallback) | ✅ |
 | GIMP diagnostics: log capture, plugin port/weight checks, model-list repair | ✅ |
 | Optional PhotoGIMP installer from the official GPL-3.0 release (Windows) | ✅ |

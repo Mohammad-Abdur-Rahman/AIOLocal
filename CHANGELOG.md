@@ -6,6 +6,69 @@ All notable changes to AIO Local are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.4.4] - 2026-11-30
+
+Post-0.4.3 correctness pass: the memory view now shows everything, roll-ups
+cover every page in their range, and the parser detects figures on dark or
+coloured pages and re-reads broken math with the vision model.
+
+### Fixed
+
+- **The Tools button no longer disappears when switched on.** `.btn.ghost`
+  was declared after `.btn.primary` at equal specificity, so the primary
+  gradient was replaced with a transparent background while the dark accent
+  text stayed. Ghost now only applies when the button is not primary.
+- **Memory is no longer silently truncated.** The Memory view requests up to
+  1 000 summaries (server cap 5 000), the tree outline returns every chunk
+  (not 60) with its full text (not 200 characters), node summaries render in
+  full (not 600 characters), and summary bodies are no longer cut at 240
+  characters.
+- **A roll-up covers its whole page range.** The prompt now forbids dropping a
+  note and forbids meta-commentary ("note 1 says..."). After the model answers,
+  the builder verifies that every input left a distinctive token in the result
+  and appends a lossless digest of any it missed. Per-note truncation was raised
+  from 4 000 to 6 000 characters and the output budget from 700 to 1 200 tokens.
+- **Section summaries list one line per page** instead of joining the first 420
+  characters and cutting the whole section at 2 200 characters, so later pages
+  in a range are no longer lost. `document_page_notes` keeps the full page
+  (not 2 000 characters), and tree backfill prefers the full `document_pages`
+  text over the old truncated note.
+- **Rows already stored can be rebuilt.** `POST /memory/trees/{id}/rebuild`
+  drops the old parents and re-rolls from the stored chunks; the tree detail
+  panel has a **Rebuild summaries** button.
+- **Retrying a failed long task can no longer be undone by the old worker.**
+  The failure state is written before the worker thread has fully exited, so a
+  quick resume could race its `finally` block and stay stuck on `error`. The
+  retiring worker is now detached and cannot overwrite the fresh run.
+
+### Parser
+
+- **VGSP is background-aware.** The page margin is sampled to estimate the
+  background and its polarity, then content is thresholded relative to that
+  background. Dark-mode and tinted pages (light ink on a dark ground) are now
+  detected, not just white pages.
+- **Thin lines survive.** Downscaling now dilates the ink colour before
+  thresholding, and nearby components are merged, so number lines, axes,
+  dashed graphs and Venn/cylinder outlines become one crop instead of noise.
+- **Embedded images count as figures.** pdfium image objects are measured
+  separately (`image_area`, `image_objects`); a pure picture on a text page
+  triggers the vision pass even when there are no vector paths. The figure
+  union/area floors were lowered so a 6-8 % triangle or number line is found.
+- **Broken math is detected and re-read.** A line with a math keyword, digits
+  and letters but no real operator (the `-32 1 x G` pattern from a broken
+  symbolic-font `ToUnicode` map) sets `math_garbled`. That page is transcribed
+  from the image in full, not "patched" from the wrong text layer. `<` and `>`
+  and the inequality variants were added to the math character set, and
+  Unicode dashes are normalised before Markdown/KaTeX rendering.
+
+### Notes
+
+- The tree is a deterministic fixed-fan-out roll-up (groups of three, page
+  aligned), **not** RAPTOR's UMAP + Gaussian-mixture clustering. RAPTOR groups
+  semantically similar nodes; this tree groups adjacent pages so a page range
+  and its provenance stay exact. Both preserve every leaf; only the parent
+  grouping differs.
+
 ## [0.4.3] - 2026-11-30
 
 Hard-off enforcement, the unified chat turn, per-block document inspection, and

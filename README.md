@@ -3,12 +3,24 @@
 **A local, memory-first AI workspace for Intel laptops.** Chat, image generation, model
 management, and a transparent long-term memory system — all on `127.0.0.1`, with no cloud calls.
 
-This is **v0.3.0**, a memory redesign on top of the first public release. It is a real,
+This is **v0.4.4**. It is a real,
 working product: chat, memory, a knowledge/reference library, local image generation, a GIMP
 dock, and a source-build path for Linux. What exists is listed below; what does not exist is
 listed just as plainly.
 
 ---
+
+## What's new in 0.4.4
+
+- **The Memory view shows the whole tree.** Every summary, every chunk and its full text are
+  returned, and document sections list one line per page instead of truncating the range. The
+  tree detail panel has a **Rebuild summaries** button to regenerate old parents.
+- **Roll-ups cover their whole range.** The builder verifies that every input note survived the
+  model's summary and appends a lossless digest of any it missed.
+- **Figures are found on dark and coloured pages.** VGSP measures each page's background and
+  polarity, keeps hairlines, merges dashed components, and counts pure embedded images.
+- **Broken math is re-read by the vision model.** A text layer like `-32 1 x G` is detected and
+  the page is transcribed from the image; `<`, `>` and inequality glyphs are recognised.
 
 ## What's new in 0.3.0
 

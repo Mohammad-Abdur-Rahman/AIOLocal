@@ -16,8 +16,11 @@ from aiolocal.extract import (
     Line,
     PageLayout,
     PageResult,
+    _clean_math,
+    _garbled_math,
     _mineru_from_zip,
     blocks_for,
+    flags_for,
     furniture,
     is_furniture,
     merge_pages,
@@ -640,3 +643,45 @@ def test_needs_vision_blank_page():
         # Page 78 is a blank page in test.pdf -> sparse -> vision needed.
         result = doc.native_page(78)
     assert needs_vision(result, "auto") is True
+
+
+# ------------------------------------------------------------- math / images
+def test_garbled_math_line_is_detected():
+    """A symbolic-font inequality reads like "-32 1 x G"; flag it for vision."""
+    assert _garbled_math([_line("Represent the inequality -32 1 x G on the number line")])
+
+
+def test_good_math_line_is_not_flagged():
+    assert not _garbled_math([_line("Solve 3x + 2 = 11 and show your working")])
+    assert not _garbled_math([_line("The diagram shows a triangle OPQ")])
+
+
+def test_flags_for_marks_garbled_math():
+    layout = PageLayout(page_no=1, width=500, height=700)
+    layout.lines.append(_line("Find the 3 inequalities that define -32 1 x G"))
+    flags = flags_for(layout, [])
+    assert flags["math_garbled"] is True
+
+
+def test_needs_vision_flags_garbled_math_even_with_clean_prose():
+    page = PageResult(
+        page_no=1,
+        markdown="Plenty of clear prose " * 40,
+        source="native",
+        flags={"chars": 900, "math_garbled": True},
+    )
+    assert needs_vision(page, "auto") is True
+
+
+def test_needs_vision_flags_a_pure_embedded_image():
+    page = PageResult(
+        page_no=1,
+        markdown="Plenty of clear prose " * 40,
+        source="native",
+        flags={"chars": 900, "image_area": 0.2, "image_objects": 1},
+    )
+    assert needs_vision(page, "auto") is True
+
+
+def test_clean_math_normalises_unicode_dashes():
+    assert _clean_math("\u201332 \u2212 1") == "-32 - 1"

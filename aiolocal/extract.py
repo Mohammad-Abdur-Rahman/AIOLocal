@@ -44,12 +44,16 @@ log = logging.getLogger(__name__)
 MIN_TEXT_CHARS = 200
 # A vector drawing covering this share of the page is worth a vision pass: the
 # text layer says "the diagram shows..." but only the picture has the labels.
-FIGURE_VISION_AUTO = 0.10
+FIGURE_VISION_AUTO = 0.06
 FIGURE_VISION_ALL = 0.02
 # A chart is often many small bars, so the union bounding box and the object
-# count catch diagrams the summed "large object" area misses.
-FIGURE_VISION_UNION = 0.12
-FIGURE_VISION_OBJECTS = 50
+# count catch diagrams the summed "large object" area misses. A number line or
+# a thin triangle can cover only ~6-8% of the page, so the union floor is low.
+FIGURE_VISION_UNION = 0.06
+FIGURE_VISION_OBJECTS = 24
+# A pure embedded picture (no vector paths) covering this share of the page is
+# a scanned figure/diagram, even when the page's prose is perfect.
+FIGURE_VISION_IMAGE = 0.04
 FIGURE_MIN_SIDE = 24.0
 BAND_PAD = 2.0
 # Horizontal gaps in glyph boxes: cell separators are wide (table columns),
@@ -60,7 +64,25 @@ WORD_GAP = 3.0
 # ahead of the previous one is an axis tick or a data value, not a question.
 MAX_QUESTION_STEP = 6
 
-MATH_CHARS = set("∫∑√≤≥×÷±πθ°∝⇒⇔∈∉⊂⊆∪∩≠≈∞−→←↔")
+MATH_CHARS = set("∫∑√≤≥×÷±πθ°∝⇒⇔∈∉⊂⊆∪∩≠≈∞−→←↔<>⩽⩾≦≧≨≩≪≫≡≢∼–—")
+
+# A math question whose text layer has digits and letters but no real operator
+# is usually a broken symbolic-font mapping, e.g. "-32 1 x G" for an inequality.
+_MATH_WORDS_RE = re.compile(
+    r"(?i)\b(inequalit(?:y|ies)|equation|solve|simplify|express|calculate|"
+    r"evaluate|factorise|factorize|expand|rearrange|subject\s+of)\b"
+)
+_REAL_OPERATOR_RE = re.compile(r"[=<>+×÷≤≥≠≈≡]")
+# Broken symbolic fonts usually leave a lone math variable glued to a number
+# ("-32 1 x G", "x 37") or a doubled operator ("--", "== "). A normal monomial
+# such as "6ac" must not trigger this, so the letter must really stand alone.
+_ISOLATED_LETTER_RE = re.compile(r"(?<!\w)([A-Za-z])(?!\w)")
+_DOUBLE_OPERATOR_RE = re.compile(r"--|-\s+-|==|\+\s*\+")
+_JAMMED_TOKEN_RE = re.compile(r"\b(?:\d+[A-Za-z]{2,}|[A-Za-z]{2,}\d+)\b")
+_MATH_DASHES = str.maketrans(
+    {"\u2013": "-", "\u2014": "-", "\u2212": "-", "\u00a0": " ",
+     "\u200b": "", "\u200c": "", "\u200d": "", "\ufeff": ""}
+)
 
 _QUESTION_RE = re.compile(r"^(\d{1,2})\s*[.)]?\s+(?=[A-Z([0-9])")
 _QUESTION_ALONE_RE = re.compile(r"^(\d{1,2})\s*[.)]?$")
@@ -103,6 +125,10 @@ class PageLayout:
     # "large object" area but a large object count, so both are tracked.
     figure_objects: int = 0
     figure_union: float = 0.0
+    # Embedded raster images only (no vector paths). A pure picture placed on
+    # the page has zero paths, so it needs its own signal.
+    image_objects: int = 0
+    image_area: float = 0.0
     # True when the drawings are a decorative page border, not a diagram.
     figure_frame: bool = False
 
@@ -278,19 +304,35 @@ def read_page(pdf, page_no: int) -> PageLayout:
         try:
             large_area = 0.0
             boxes: list[tuple[float, float, float, float]] = []
+            image_boxes: list[tuple[float, float, float, float]] = []
             for obj in page.get_objects():
                 try:
-                    if obj.type != 2:
+                    # 2 = vector path, 3 = embedded raster image. A diagram can
+                    # be either; a pure picture (a scanned figure placed on the
+                    # page) has no paths at all, so images must count too.
+                    kind = obj.type
+                    if kind not in (2, 3):
                         continue
                     bx0, by0, bx1, by1 = obj.get_bounds()
                 except Exception:
                     continue
                 boxes.append((bx0, by0, bx1, by1))
+                if kind == 3:
+                    image_boxes.append((bx0, by0, bx1, by1))
                 if bx1 - bx0 >= FIGURE_MIN_SIDE and by1 - by0 >= FIGURE_MIN_SIDE:
                     large_area += (bx1 - bx0) * (by1 - by0)
             if width * height > 0:
                 layout.figure_area = min(1.0, large_area / (width * height))
+                layout.image_area = min(
+                    1.0,
+                    sum(
+                        max(0.0, bx1 - bx0) * max(0.0, by1 - by0)
+                        for bx0, by0, bx1, by1 in image_boxes
+                    )
+                    / (width * height),
+                )
             layout.figure_objects = len(boxes)
+            layout.image_objects = len(image_boxes)
             if boxes and width > 0 and height > 0:
                 ux0 = min(b[0] for b in boxes)
                 uy0 = min(b[1] for b in boxes)
@@ -306,6 +348,8 @@ def read_page(pdf, page_no: int) -> PageLayout:
             layout.figure_area = 0.0
             layout.figure_objects = 0
             layout.figure_union = 0.0
+            layout.image_objects = 0
+            layout.image_area = 0.0
             layout.figure_frame = False
         try:
             page.close()
@@ -441,6 +485,49 @@ def _math_density(text: str) -> float:
         return 0.0
     marks = sum(1 for ch in text if ch in MATH_CHARS)
     return marks / max(1, len(text))
+
+
+def _clean_math(text: str) -> str:
+    """Normalise dashes and invisible characters so an equation can render."""
+    return str(text or "").translate(_MATH_DASHES)
+
+
+def _garbled_math(lines: list[Line]) -> bool:
+    """True when a math line looks like a broken font/Unicode mapping.
+
+    pdfium returns the text layer exactly, including a broken ToUnicode map.
+    Exam papers commonly print inequalities with a symbolic font, and the layer
+    then reads like ``-32 1 x G``: digits and a lone ``x``/``G`` but no real
+    operator. Such a line must be re-read from the page image, because no amount
+    of Markdown/KaTeX repair can recover the missing glyphs.
+    """
+    for line in lines or []:
+        text = " ".join(str(line.text or "").split())
+        if len(text) < 4 or not _MATH_WORDS_RE.search(text):
+            continue
+        if _REAL_OPERATOR_RE.search(text):
+            continue
+        has_digit = any(ch.isdigit() for ch in text)
+        has_letter = any(ch.isalpha() for ch in text)
+        if not (has_digit and has_letter):
+            continue
+        # Ignore the question's own part labels, e.g. "3 (a) Solve ...": the
+        # lone "a" there is prose, not a broken symbol.
+        body = re.sub(r"\(\s*(?:[a-z]|[ivx]{1,4})\s*\)", " ", text, flags=re.I)
+        if _DOUBLE_OPERATOR_RE.search(body):
+            return True
+        if len(_JAMMED_TOKEN_RE.findall(body)) >= 2:
+            return True
+        # A lone variable next to a digit, e.g. "1 x", "x 37" or "s 2". Skip
+        # "a"/"i", which are ordinary English words, so "13 A group ..." and
+        # "in a ..." are not mistaken for a broken formula.
+        for match in _ISOLATED_LETTER_RE.finditer(body):
+            if match.group(1).lower() in ("a", "i"):
+                continue
+            around = body[max(0, match.start() - 3) : match.end() + 3]
+            if any(ch.isdigit() for ch in around):
+                return True
+    return False
 
 
 def _filter_question_sequence(blocks: list[dict]) -> None:
@@ -629,7 +716,7 @@ def render_markdown(blocks: list[dict]) -> str:
                 # an empty line between every row and break the table.
                 out.append("\n".join(_table_markdown(rows)))
         elif kind == "equation":
-            out.append(str(block.get("text") or ""))
+            out.append(_clean_math(str(block.get("text") or "")))
         elif kind == "text":
             out.append(str(block.get("text") or ""))
         elif kind == "figure":
@@ -652,11 +739,16 @@ def flags_for(layout: PageLayout, blocks: list[dict]) -> dict:
         "figure_objects": layout.figure_objects,
         "figure_union": round(layout.figure_union, 3),
         "figure_frame": layout.figure_frame,
+        "image_objects": layout.image_objects,
+        "image_area": round(layout.image_area, 3),
         "questions": [int(b["number"]) for b in blocks if b.get("kind") == "question"],
         "tables": kinds.count("table"),
         "equations": kinds.count("equation"),
         "headings": kinds.count("heading"),
         "lines": len(layout.lines),
+        # A broken math text layer must reach the vision path, even when the
+        # page also has enough prose to look "good".
+        "math_garbled": _garbled_math(layout.lines),
     }
 
 
@@ -1538,16 +1630,26 @@ def needs_vision(page: PageResult, mode: str) -> bool:
     area = float(flags.get("figure_area") or 0.0)
     union = float(flags.get("figure_union") or 0.0)
     objects = int(flags.get("figure_objects") or 0)
+    image_area = float(flags.get("image_area") or 0.0)
     frame = bool(flags.get("figure_frame") or False)
+    if bool(flags.get("math_garbled")):
+        # The text layer cannot be trusted for this page's equations.
+        return True
     if mode in ("all", "true", "1", "yes"):
         if frame:
             return False
-        return area >= FIGURE_VISION_ALL or union >= 0.02 or objects >= 8
+        return (
+            area >= FIGURE_VISION_ALL
+            or union >= 0.02
+            or objects >= 8
+            or image_area >= 0.01
+        )
     if frame:
         # A decorative border over a text page is not a diagram.
         return False
     return (
         area >= FIGURE_VISION_AUTO
         or union >= FIGURE_VISION_UNION
-        or (objects >= FIGURE_VISION_OBJECTS and union >= 0.05)
+        or (objects >= FIGURE_VISION_OBJECTS and union >= 0.035)
+        or image_area >= FIGURE_VISION_IMAGE
     )

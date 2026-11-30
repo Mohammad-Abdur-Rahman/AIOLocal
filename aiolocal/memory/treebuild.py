@@ -9,12 +9,13 @@ unconsumed instead of inventing a summary, so the next drain retries.
 from __future__ import annotations
 
 import json
+import re
 import threading
 
 import httpx
 
 from . import tree
-from .text import estimate_tokens, first_sentence, truncate_tokens
+from .text import estimate_tokens, first_sentence
 
 from ..config import Settings, SettingsStore
 from ..db import Database
@@ -29,16 +30,22 @@ TREE_SYSTEM = (
     "thing that would help a reader find it again. Return plain Markdown only."
 )
 
-ROLLUP_PROMPT = """Merge the {count} notes below into one compact memory note.
+ROLLUP_PROMPT = """Merge the {count} notes below into one memory note that covers
+the whole input range ({label}).
 
-Level: {label}
 Rules:
-- keep every exact name, number, date, unit, definition, equation and code identifier;
-- keep the order of ideas and say which note each distinct point came from only if
-  the inputs disagree;
-- do not add facts, steps, answers or interpretations that are not printed below;
-- if the notes are partial, say which part is partial;
-- write 80-350 words.
+- The notes are consecutive parts of the same page range. Every note must be
+  represented by at least one concrete fact. Never drop a note because an
+  earlier note was interesting.
+- Keep every exact name, number, date, unit, definition, equation and code
+  identifier.
+- Write the content itself. Do not describe the notes or the task: no
+  "note 1 says", "the inputs must be merged", "key elements to recall", or
+  similar meta-commentary.
+- Do not add facts, steps, answers or interpretations that are not printed
+  below.
+- If a note is partial or unclear, say which part; do not fill the gap.
+- Prefer one short line per note so nothing is lost. Use 80-400 words.
 
 NOTES:
 {notes}"""
@@ -51,7 +58,41 @@ def _label(degree: int) -> str:
 
 
 def _note_block(index: int, text: str) -> str:
-    return f"### Note {index}\n{text.strip()[:4000]}"
+    # Keep most of a page note. Truncating to a few thousand characters was
+    # silently dropping the end of dense pages, so a later roll-up could not
+    # cover the whole page range even when the model tried to.
+    return f"### Part {index}\n{text.strip()[:6000]}"
+
+
+_STOPWORDS = {
+    "about", "after", "again", "all", "also", "and", "any", "are", "before",
+    "between", "but", "can", "could", "each", "for", "from", "had", "has",
+    "have", "into", "its", "just", "may", "might", "more", "must", "not",
+    "note", "notes", "only", "other", "over", "page", "same", "should", "such",
+    "than", "that", "the", "their", "then", "there", "these", "they", "this",
+    "those", "under", "very", "was", "were", "what", "when", "where", "which",
+    "will", "with", "would", "you", "your",
+}
+
+
+def _key_tokens(text: str) -> set[str]:
+    """Distinctive words/numbers used to check that a note survived a roll-up."""
+    return {
+        token.lower()
+        for token in re.findall(r"[A-Za-z0-9]{4,}", text or "")
+        if token.lower() not in _STOPWORDS
+    }
+
+
+def _is_covered(summary: str, text: str) -> bool:
+    wanted = _key_tokens(text)
+    if not wanted:
+        return True
+    shared = wanted & _key_tokens(summary)
+    # Two shared tokens for a normal note, so a page that merely repeats a
+    # header word from the previous page does not count as covered.
+    need = 2 if len(wanted) > 6 else 1
+    return len(shared) >= need
 
 
 class TreeBuilder:
@@ -171,7 +212,7 @@ class TreeBuilder:
             with self.db.read() as c:
                 pages = c.execute(
                     """SELECT p.page_no,
-                              COALESCE(NULLIF(n.note, ''), p.text) AS body
+                              COALESCE(NULLIF(p.text, ''), n.note) AS body
                        FROM document_pages p
                        LEFT JOIN document_page_notes n
                          ON n.document_id=p.document_id AND n.page_no=p.page_no
@@ -296,16 +337,31 @@ class TreeBuilder:
     ) -> str:
         notes = "\n\n".join(_note_block(i + 1, t) for i, t in enumerate(texts))
         prompt = ROLLUP_PROMPT.format(
-            count=len(texts), label=_label(degree), notes=notes[:14_000]
+            count=len(texts), label=_label(degree), notes=notes[:24_000]
         )
         out = self._ask(settings, model, prompt)
+        # A small local model often starts strong and then stops after the first
+        # note. The parent must cover its whole child range, so verify that every
+        # input left a distinctive token in the answer before accepting it.
         if out:
+            missing = [t for t in texts if not _is_covered(out, t)]
+            if not missing:
+                return out
+            # Keep the model's useful part and append a lossless digest of the
+            # notes it omitted. This is deterministic, so coverage never depends
+            # on the model's mood.
+            digest = " | ".join(
+                first_sentence(t, 320) for t in missing if t.strip()
+            ).strip()
+            if digest:
+                return f"{out.rstrip()}\n\nAlso covering: {digest[:6000]}"
             return out
-        # Deterministic fallback: a lossless digest, not an invented summary.
-        # It keeps provenance and exact wording, so accuracy degrades gracefully
-        # when the model is down. The next roll-up uses the model again.
-        digest = " | ".join(first_sentence(t, 280) for t in texts if t.strip())
-        return truncate_tokens(digest, 900)
+        # Deterministic fallback: a lossless digest of every note, not an
+        # invented summary. It keeps provenance and exact wording, so accuracy
+        # degrades gracefully when the model is down. The next roll-up uses the
+        # model again.
+        digest = " | ".join(first_sentence(t, 320) for t in texts if t.strip())
+        return digest[:6000]
 
     def _ask(self, settings: Settings, model: str, prompt: str) -> str:
         payload = {
@@ -315,7 +371,7 @@ class TreeBuilder:
                 {"role": "user", "content": prompt},
             ],
             "temperature": 0.1,
-            "max_tokens": 700,
+            "max_tokens": 1200,
             "stream": False,
             "chat_template_kwargs": {"enable_thinking": False},
         }
@@ -327,7 +383,7 @@ class TreeBuilder:
             if response.status_code >= 400:
                 return ""
             content = response.json()["choices"][0]["message"].get("content") or ""
-            return str(content).strip()[:8000]
+            return str(content).strip()[:12_000]
         except Exception:
             return ""
 

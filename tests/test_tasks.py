@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import threading
 import time
 from pathlib import Path
 
@@ -140,6 +141,45 @@ def test_a_failed_segment_does_not_advance_the_cursor(tmp_path: Path):
     assert current["state"] == "done"
     assert current["cursor"] == 6
     assert len(worker.draft(task["id"])["chunks"]) == 2
+
+
+def test_resume_retires_a_worker_that_is_still_unwinding(tmp_path: Path):
+    """A failing worker's ``finally`` must not undo the resume.
+
+    The error state is written before the worker thread has fully exited. If the
+    user retries in that window, the old thread may still be registered; resuming
+    must retire it and start a fresh continuation instead of letting the old
+    ``finally`` flip the task back to ``error``.
+    """
+    worker, db, _ = make_env(tmp_path)
+    document_id = add_document(db, 6)
+
+    worker._ask = lambda settings, model, prompt, *, max_tokens: ""
+    task = worker.start(
+        conversation_id="chat-4",
+        instruction="List every question",
+        document_ids=[document_id],
+        batch=3,
+    )
+    current = wait_for(worker, task["id"])
+    assert current["state"] == "error"
+    assert current["cursor"] == 0
+
+    # Pretend the failing worker is still alive inside its ``finally`` block.
+    stop = threading.Event()
+    stale = threading.Thread(target=stop.wait, name="task-stale")
+    stale.start()
+    with worker._lock:
+        worker._threads[task["id"]] = stale
+
+    worker._ask = lambda settings, model, prompt, *, max_tokens: "COVERED: 4-6\n- item"
+    assert worker.resume(task["id"], batch=3)
+    stop.set()
+    stale.join(timeout=2.0)
+
+    current = wait_for(worker, task["id"])
+    assert current["state"] == "done", current
+    assert current["cursor"] == 6
 
 
 def test_pause_stops_the_run_and_resume_appends(tmp_path: Path):

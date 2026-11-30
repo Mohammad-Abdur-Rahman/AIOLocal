@@ -825,7 +825,7 @@ def record_usage(db: Database, tree_id: str, node_ids: Iterable[str]) -> None:
 
 
 # ----------------------------------------------------------------------- views
-def outline(db: Database, tree_id: str, *, max_chunks: int = 60) -> dict:
+def outline(db: Database, tree_id: str, *, max_chunks: int = 0) -> dict:
     """Return the tree as a nested structure for the Memory view."""
     tree = get_tree(db, tree_id)
     if not tree:
@@ -850,7 +850,12 @@ def outline(db: Database, tree_id: str, *, max_chunks: int = 60) -> dict:
         }
 
     node_list = sorted(nodes.values(), key=lambda n: (n.degree, n.ordinal))
-    chunk_list = sorted(chunks.values(), key=lambda ch: ch.ordinal)[:max(1, int(max_chunks))]
+    ordered_chunks = sorted(chunks.values(), key=lambda ch: ch.ordinal)
+    # ``max_chunks=0`` means every chunk: the Memory view must let the user
+    # inspect the whole tree, not a 60-row preview.
+    if int(max_chunks) > 0:
+        ordered_chunks = ordered_chunks[: int(max_chunks)]
+    chunk_list = ordered_chunks
     return {
         "tree": tree,
         "nodes": [node_dict(n) for n in node_list],
@@ -861,7 +866,7 @@ def outline(db: Database, tree_id: str, *, max_chunks: int = 60) -> dict:
                 "tokens": ch.tokens,
                 "complete": ch.complete,
                 "consumed": ch.parent_id is not None,
-                "text": ch.text[:200],
+                "text": ch.text,
             }
             for ch in chunk_list
         ],

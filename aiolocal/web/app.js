@@ -625,6 +625,9 @@
     if (!button) return;
     button.textContent = state.chatTools ? "Tools: on" : "Tools: off";
     button.classList.toggle("primary", state.chatTools);
+    // Keep exactly one visual state: primary (filled) when on, ghost when off.
+    // Removing ghost while primary avoids the transparent-background override.
+    button.classList.toggle("ghost", !state.chatTools);
     button.title = state.chatTools
       ? "This turn runs in OpenCode: it can read and edit files, run commands and call REA."
       : "Send this turn straight to the local model.";
@@ -1240,7 +1243,7 @@
         : "/memory/trees?limit=200";
       const [topics, summaries, jobs, trees] = await Promise.all([
         api("/memory/topics"),
-        api("/memory/summaries?limit=60"),
+        api("/memory/summaries?limit=1000"),
         api("/memory/jobs?limit=40"),
         api(treeUrl),
       ]);
@@ -1354,7 +1357,7 @@
                     <span class="badge">${node.page_from ? `pages ${node.page_from}-${node.page_to}` : `${node.children.length} children`}</span>
                     <span class="muted small">relevance ${Number(node.relevance || 0).toFixed(2)}</span>
                   </div>
-                  <div class="result-body">${escapeHtml(String(node.summary || "").slice(0, 600))}</div>
+                  <div class="result-body">${escapeHtml(String(node.summary || ""))}</div>
                 </div>`).join("")}
             </details>`).join("")
         : '<p class="muted small">No summaries yet. Groups of 3 complete chunks roll up automatically.</p>';
@@ -1368,7 +1371,9 @@
           </details>`
         : "";
       box.innerHTML = `
-        <p class="muted small">${Number(stats.chunks || 0)} chunks (${Number(stats.chunks_complete || 0)} complete) · ${Number(stats.nodes || 0)} summaries · depth ${Number(stats.depth || 0)} · ${Number(stats.chunks_unrolled || 0)} waiting to roll up.</p>
+        <p class="muted small">${Number(stats.chunks || 0)} chunks (${Number(stats.chunks_complete || 0)} complete) · ${Number(stats.nodes || 0)} summaries · depth ${Number(stats.depth || 0)} · ${Number(stats.chunks_unrolled || 0)} waiting to roll up.
+          <button class="btn ghost small" type="button" data-rebuild-tree="${escapeAttr(treeId)}" title="Regenerate every summary from the stored chunks with the current prompts">Rebuild summaries</button>
+        </p>
         ${nodeHtml}
         ${chunkHtml}`;
     } catch (err) {
@@ -1408,7 +1413,7 @@
           <button class="btn ghost small danger" type="button" data-delete-summary="${escapeAttr(s.id)}" title="Delete this memory entry">Delete</button>
         </div>
         <div class="summary-sub">${escapeHtml(s.topic_slug || "unsorted")} · ${escapeHtml(s.kind || "episodic")} · salience ${Number(s.salience || 0).toFixed(2)} · ${s.message_count || 0} messages</div>
-        <div class="summary-body">${escapeHtml(String(s.body || "").slice(0, 240))}${String(s.body || "").length > 240 ? "…" : ""}</div>
+        <div class="summary-body">${escapeHtml(String(s.body || ""))}</div>
       </div>`).join("");
   }
 
@@ -3229,6 +3234,22 @@
     });
     $("#chat-task-open").addEventListener("click", openTaskDraft);
     $("#tree-select").addEventListener("change", (event) => refreshTreeDetail(event.target.value));
+    $("#tree-detail").addEventListener("click", async (event) => {
+      const button = event.target.closest("[data-rebuild-tree]");
+      if (!button) return;
+      const treeId = button.getAttribute("data-rebuild-tree");
+      if (!treeId) return;
+      if (!window.confirm("Regenerate every summary in this tree from its stored chunks? The chunks themselves are not changed.")) return;
+      button.disabled = true;
+      try {
+        const result = await api(`/memory/trees/${encodeURIComponent(treeId)}/rebuild`, { method: "POST" });
+        toast(`Rebuilding ${Number(result.reset || 0)} summaries in the background.`);
+        await refreshTreeDetail(treeId);
+      } catch (err) {
+        toast(err.message, true);
+        button.disabled = false;
+      }
+    });
     $("#tree-kind").addEventListener("change", () => { refreshTrees().catch((err) => toast(err.message, true)); });
     $("#tree-delete").addEventListener("click", deleteSelectedTree);
     $("#tree-clear").addEventListener("click", clearTrees);

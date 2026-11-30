@@ -66,6 +66,49 @@ def test_plan_crops_returns_a_blank_page_with_nothing():
     assert vgsp.plan_crops(image.getvalue(), []) == []
 
 
+def test_plan_crops_reads_a_dark_page_with_light_ink():
+    """A dark-mode page must be thresholded relative to its own background."""
+    image = Image.new("RGB", (400, 600), (20, 24, 30))
+    draw = ImageDraw.Draw(image)
+    draw.rectangle((100, 200, 250, 320), outline=(235, 240, 250), width=3)
+    out = BytesIO()
+    image.save(out, format="PNG")
+
+    level, dark = vgsp._background_level(Image.open(BytesIO(out.getvalue())).convert("L"))
+    crops = vgsp.plan_crops(out.getvalue(), [])
+
+    assert dark is True
+    assert level < 128
+    assert len(crops) == 1
+    x0, y0, x1, y1 = crops[0]["bbox"]
+    assert abs(x0 - 0.25) < 0.06 and abs(y0 - 0.333) < 0.06
+
+
+def test_plan_crops_finds_a_thin_number_line():
+    """A one-pixel axis/number line is a figure, not noise to discard."""
+    image = Image.new("RGB", (400, 600), "white")
+    draw = ImageDraw.Draw(image)
+    draw.line((50, 300, 350, 300), fill=(110, 110, 110), width=1)
+    out = BytesIO()
+    image.save(out, format="PNG")
+
+    crops = vgsp.plan_crops(out.getvalue(), [])
+
+    assert len(crops) == 1
+    x0, y0, x1, y1 = crops[0]["bbox"]
+    assert x1 - x0 > 0.6
+    assert abs(y0 - 0.5) < 0.06
+
+
+def test_background_level_detects_a_white_page():
+    image = Image.new("RGB", (60, 80), "white")
+
+    level, dark = vgsp._background_level(image)
+
+    assert level > 200
+    assert dark is False
+
+
 def test_crop_bytes_returns_a_jpeg_for_the_box():
     crop = vgsp.crop_bytes(_page_image(), [0.25, 0.33, 0.63, 0.54])
 

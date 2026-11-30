@@ -1,11 +1,12 @@
 # Next phase — unified tool-calling chat (v2, source-verified)
 
-Status: **partially implemented.** P0-1 through P0-4 are in the tree and
-covered by tests. The checklist, its API and the OpenCode plugin exist, but
-`hard_off` catalog removal and the unified AIO↔OpenCode chat turn are still
-ahead. Every claim below was checked against the actual sources on this
-machine; the evidence is cited inline as `file:line`. Anything not backed by a
-citation is marked **unverified**.
+Status: **through 0.4.4.** P0-1 through P0-4, the checklist (including live
+`hard_off` catalog removal), the AIO plugin, REA over MCP, the unified
+AIO↔OpenCode chat turn and the opt-in VGSP parser are all in the tree and
+covered by tests. What remains opt-in or ahead is noted per section. Every claim
+below was checked against the actual sources on this machine; the evidence is
+cited inline as `file:line`. Anything not backed by a citation is marked
+**unverified**.
 
 Supersedes v1 of this document. Two v1 assumptions were wrong and are corrected
 here:
@@ -312,8 +313,15 @@ Per page:
    converted to the same `PageResult`/`Block` shape (already partly there:
    `parse_docling_json`, `parse_mineru_content_list`).
 3. **Delta vision** — subtract every region already covered by text/table blocks.
-   What remains *and* is non-background is a candidate figure region. This is the
-   cheap step: it costs one page raster and no model call for text-only pages.
+   What remains *and* is non-background is a candidate figure region. The page
+   margin is sampled to estimate the **background luminance and polarity**
+   (`vgsp._background_level`), so a white page, a tinted page and a dark-mode
+   page (light ink on a dark ground, as on papacambridge) share one rule:
+   content is whatever differs from the background by a real margin. Hairlines
+   survive a `MaxFilter`/`MinFilter` dilation before thresholding and nearby
+   components are merged, so a one-pixel number line or a dashed axis becomes
+   one crop instead of noise. This is the cheap step: it costs one page raster
+   and no model call for text-only pages.
 4. **Crop → VLM** — send only the surviving crops (plus a page-scale reference)
    to the vision model with a schema: `{kind: chart|diagram|photo|table-fragment,
    title, description, extracted_labels[], confidence}`. OCR labels come from the
@@ -337,6 +345,19 @@ Per page:
 stored in `document_pages.layout`, so the model can address one exact text run
 (or one figure description) instead of re-summarising the page.
 
+**Figures without vector paths.** pdfium image objects are measured separately
+(`image_objects`, `image_area`); a pure embedded picture on a text page triggers
+the vision pass even when the page has no paths at all. The union/area floors
+were lowered so a 6-8 % triangle, histogram or number line is found.
+
+**Broken math.** A page whose text layer has a math keyword and digits but no
+real operator — the `-32 1 x G` left by a broken symbolic-font `ToUnicode` map —
+sets `math_garbled`. That page is transcribed from the image in full
+(`source="vision-math"`) rather than "patched" from the wrong characters, with a
+fallback to the visual-notes pass if the model cannot re-read it. `<`, `>` and
+the inequality variants are in the math character set, and Unicode dashes are
+normalised before Markdown/KaTeX rendering.
+
 All three would read the same `document_pages` rows the tree is built from, so
 inspection and memory cannot disagree.
 
@@ -358,6 +379,16 @@ rollup fan-out 3 (`tree.py:485+`). Required changes:
    does **not** change `chunk_text` output, so retrieval scores are unaffected.
 3. Nothing in `retrieve.py` changes. Its document path
    (`retrieve.py:386-495`) already reads page text by page number.
+
+**RAPTOR.** The RAPTOR sources (`raptor-master/…/cluster_utils.py`,
+`tree_builder.py`, `cluster_tree_builder.py`) were read directly. This tree is
+**not** RAPTOR's clustering tree: RAPTOR embeds every node, reduces with UMAP and
+groups with a Gaussian mixture model, so a parent can summarise semantically
+similar pages from anywhere in the document. Here a parent is a fixed group of
+three adjacent, page-aligned children, which keeps `page_from`/`page_to` exact
+and monotonic and never loses a leaf. Both are recursive and lossless; only the
+grouping differs. A future `cluster` roll-up mode could add the UMAP+GMM
+grouping behind a setting without changing the leaves.
 
 ---
 

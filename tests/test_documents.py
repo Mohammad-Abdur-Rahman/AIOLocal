@@ -479,3 +479,69 @@ def test_deleted_custom_chat_model_falls_back_to_a_vision_model(tmp_path: Path):
     analyzer.models = manager
 
     assert analyzer._vision_model(analyzer.settings_store.load()) == "qwen3.5-9b"
+
+
+# ------------------------------------------------------- memory completeness
+def test_section_summary_covers_every_page():
+    from aiolocal.documents import _section_summary
+
+    text = _section_summary(
+        1, 3, ["alpha page", "beta page", "gamma page"], pages=[1, 2, 3]
+    )
+
+    assert "Page 1: alpha" in text
+    assert "Page 2: beta" in text
+    assert "Page 3: gamma" in text
+
+
+def test_store_pages_keeps_the_full_page_note(tmp_path: Path):
+    analyzer, db, _ = make_analyzer(tmp_path)
+    summary_id = store.insert_summary(
+        db,
+        title="Document: Long",
+        body="",
+        topic_slug="documents",
+        kind="document",
+        source="document",
+    )
+    job = DocumentJob(
+        id="job-long",
+        filename="long.pdf",
+        path=str(tmp_path / "long.pdf"),
+        title="Long",
+        summary_id=summary_id,
+    )
+    long_text = "x" * 5000
+
+    analyzer._store_pages(job, 1, 1, long_text, 64)
+
+    with db.read() as c:
+        note = c.execute(
+            "SELECT note FROM document_page_notes WHERE document_id=? AND page_no=1",
+            (summary_id,),
+        ).fetchone()["note"]
+    assert len(note) == len(long_text)
+
+
+def test_rollup_summary_covers_every_note_when_the_model_stops_early(tmp_path: Path):
+    from aiolocal.memory.treebuild import TreeBuilder
+
+    analyzer, db, _ = make_analyzer(tmp_path)
+    settings = analyzer.settings_store.load()
+    builder = TreeBuilder(db, analyzer.settings_store, model="m")
+    # A small model that only talks about the first input.
+    builder._ask = lambda *args, **kwargs: "The first part mentions alpha."
+
+    out = builder._summarise(
+        settings,
+        "m",
+        0,
+        [
+            "alpha content about the first page",
+            "beta content about a triangle",
+            "gamma content about vectors",
+        ],
+    )
+
+    assert "beta" in out.lower()
+    assert "gamma" in out.lower()

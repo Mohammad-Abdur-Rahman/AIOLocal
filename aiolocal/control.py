@@ -308,7 +308,7 @@ async def memory_trees(request: Request, kind: str = "", limit: int = 50):
         return _err(400, "kind must be chat or document", "invalid_kind")
     return {
         "data": tree.list_trees(
-            ctx.db, kind=kind or None, limit=max(1, min(int(limit), 200))
+            ctx.db, kind=kind or None, limit=max(1, min(int(limit), 1000))
         )
     }
 
@@ -334,6 +334,23 @@ async def memory_tree_rollup(tree_id: str, request: Request, max_nodes: int = 6)
         return _err(503, "the tree builder is not running", "unavailable")
     created = ctx.trees.drain(tree_id, max_nodes=max(1, min(int(max_nodes), 50)))
     return {"ok": True, "created": created, "stats": tree.stats(ctx.db, tree_id)}
+
+
+@router.post("/memory/trees/{tree_id}/rebuild")
+async def memory_tree_rebuild(tree_id: str, request: Request):
+    """Drop the old parents and re-roll the tree with the current prompts.
+
+    Existing leaves are unchanged; only summaries are regenerated. This is how
+    a user picks up a parser/roll-up improvement without re-uploading a PDF.
+    """
+    ctx: AppContext = request.app.state.ctx
+    if not valid_id(tree_id):
+        return _err(400, "invalid tree id", "invalid_id")
+    if ctx.trees is None:
+        return _err(503, "the tree builder is not running", "unavailable")
+    reset = tree.reset_rollup(ctx.db, tree_id)
+    ctx.trees.kick(tree_id)
+    return {"ok": True, "reset": reset, "stats": tree.stats(ctx.db, tree_id)}
 
 
 @router.delete("/memory/trees/{tree_id}")
@@ -365,7 +382,7 @@ async def summaries(request: Request, limit: int = 50, offset: int = 0, topic: s
         return _err(400, "invalid topic", "invalid_topic")
     return {
         "data": store.list_summaries(
-            ctx.db, limit=max(1, min(int(limit), 200)), offset=max(0, int(offset)), topic=topic
+            ctx.db, limit=max(1, min(int(limit), 5000)), offset=max(0, int(offset)), topic=topic
         )
     }
 
@@ -410,7 +427,7 @@ async def jobs(request: Request, limit: int = 50):
         rows = c.execute(
             """SELECT id, kind, state, attempts, last_error, run_after, created_at
                FROM memory_jobs ORDER BY created_at DESC LIMIT ?""",
-            (max(1, min(int(limit), 200)),),
+            (max(1, min(int(limit), 1000)),),
         ).fetchall()
     return {"data": [dict(r) for r in rows], "counts": store.job_stats(ctx.db)}
 
@@ -1690,7 +1707,7 @@ async def document_pages(
         return _err(404, "document not found", "not_found")
     low = max(1, int(first))
     high = int(last) if int(last) >= low else low
-    cap = max(1, min(int(limit), 200))
+    cap = max(1, min(int(limit), 5000))
     if high - low + 1 > cap:
         high = low + cap - 1
     with ctx.db.read() as c:

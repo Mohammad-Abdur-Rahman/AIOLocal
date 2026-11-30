@@ -339,3 +339,23 @@ def test_backtrace_document_chunk_keeps_its_page_number(tmp_path: Path):
     assert hits[0].kind == "chunk"
     assert hits[0].page_from == 42
     assert hits[0].page_to == 42
+
+
+def test_outline_returns_every_chunk_with_its_full_text(tmp_path: Path):
+    db = Database(tmp_path / "tree.db")
+    tree_id = tree.create_tree(db, kind="document", title="all")
+    long_text = "evidence " * 120
+    for index in range(70):
+        tree.append_chunk(
+            db,
+            tree_id,
+            f"page:{index + 1}",
+            {"text": long_text + str(index), "page_no": index + 1},
+            tokens=10,
+        )
+
+    detail = tree.outline(db, tree_id)
+
+    assert len(detail["chunks"]) == 70
+    assert detail["chunks"][0]["text"].endswith("0")
+    assert len(detail["chunks"][0]["text"]) > 500

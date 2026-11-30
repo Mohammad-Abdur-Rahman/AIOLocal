@@ -406,6 +406,7 @@ class ResponseTaskWorker:
             task = self._tasks.get(task_id)
             if not task or task.state not in ("paused", "interrupted", "error"):
                 return False
+            prior = task.state
             task.pause.clear()
             task.cancel.clear()
             task.state = "running"
@@ -414,13 +415,21 @@ class ResponseTaskWorker:
             self._save(task)
             self._emit(task)
             thread = self._threads.get(task.id)
-            if thread is None or not thread.is_alive():
-                thread = threading.Thread(
-                    target=self._run, args=(task, max(1, min(int(batch), MAX_BATCH))),
-                    name=f"task-{task.id}", daemon=True,
-                )
-                self._threads[task.id] = thread
-                thread.start()
+            if prior == "paused" and thread is not None and thread.is_alive():
+                # A parked worker is waiting on ``task.pause``; clearing the
+                # event wakes *it*. Starting another thread would let two
+                # workers consume the same units.
+                return True
+            # An error/interrupted worker may still be unwinding its ``finally``.
+            # Retire it first so it cannot write "error" over this resume.
+            if thread is not None and thread.is_alive():
+                self._threads.pop(task.id, None)
+            thread = threading.Thread(
+                target=self._run, args=(task, max(1, min(int(batch), MAX_BATCH))),
+                name=f"task-{task.id}", daemon=True,
+            )
+            self._threads[task.id] = thread
+            thread.start()
             return True
 
     def cancel(self, task_id: str) -> bool:
@@ -659,7 +668,11 @@ class ResponseTaskWorker:
         finally:
             # Never leave a task reporting "running" after its worker thread has
             # gone: a reply that cannot finish is an error the user can retry.
-            if task.state == "running" and not task.pause.is_set():
+            # Only the registered worker may do this: a worker that was retired
+            # by ``resume`` must not overwrite the fresh continuation's state.
+            with self._lock:
+                owner = self._threads.get(task.id) is threading.current_thread()
+            if owner and task.state == "running" and not task.pause.is_set():
                 task.state = "error"
                 if not task.error:
                     task.error = "The task worker stopped unexpectedly."

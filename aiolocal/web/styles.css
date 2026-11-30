@@ -136,7 +136,11 @@ input[type="checkbox"] { width: 16px; height: 16px; accent-color: var(--accent);
 .btn:active { transform: translateY(1px); }
 .btn.primary { background: linear-gradient(135deg, var(--accent), var(--accent-strong)); color: var(--accent-ink); border-color: transparent; }
 .btn.primary:hover { filter: brightness(1.06); }
-.btn.ghost { background: transparent; }
+/* A ghost button is transparent only when it is not also a primary button.
+   Without :not(.primary) this rule (declared later) overrides the primary
+   gradient and leaves dark accent text on a transparent background, so the
+   toggled-on Tools button looks as if it disappeared. */
+.btn.ghost:not(.primary) { background: transparent; }
 .btn.small { padding: 5px 10px; font-size: 12px; border-radius: 8px; }
 .btn.danger { border-color: rgba(255, 112, 112, 0.4); color: var(--danger); background: transparent; }
 .btn:disabled { opacity: 0.45; cursor: not-allowed; transform: none; }

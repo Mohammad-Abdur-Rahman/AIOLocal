@@ -102,25 +102,93 @@ def _components(free: list[list[bool]], grid_w: int, grid_h: int) -> list[list[t
     return components
 
 
+def _background_level(picture) -> tuple[int, bool]:
+    """Estimate a page's background luminance and polarity.
+
+    The page margin is the most reliable background sample: it is not covered
+    by text or a figure. Sampling the border also works for dark-mode papers
+    (white text on a dark ground) and for a page whose centre is one large
+    picture. ``dark`` is True when the background is darker than mid-grey, so
+    content must be detected as *lighter* pixels.
+    """
+    width, height = picture.size
+    if picture.mode != "L":
+        picture = picture.convert("L")
+    pixels = picture.load()
+    samples: list[int] = []
+    step = max(1, min(width, height) // 120)
+    for x in range(0, width, step):
+        samples.append(pixels[x, 0])
+        samples.append(pixels[x, height - 1])
+    for y in range(0, height, step):
+        samples.append(pixels[0, y])
+        samples.append(pixels[width - 1, y])
+    if not samples:
+        return 255, False
+    samples.sort()
+    level = samples[len(samples) // 2]
+    return int(level), level < 128
+
+
+def _merge_boxes(
+    boxes: list[tuple[float, float, float, float]], gap: float = 0.008
+) -> list[tuple[float, float, float, float]]:
+    """Merge touching boxes so a dashed line or axis becomes one figure."""
+    pending = list(boxes)
+    changed = True
+    while changed:
+        changed = False
+        merged: list[tuple[float, float, float, float]] = []
+        while pending:
+            a = pending.pop()
+            index = 0
+            while index < len(pending):
+                b = pending[index]
+                if (
+                    a[0] - gap <= b[2]
+                    and b[0] - gap <= a[2]
+                    and a[1] - gap <= b[3]
+                    and b[1] - gap <= a[3]
+                ):
+                    a = (
+                        min(a[0], b[0]),
+                        min(a[1], b[1]),
+                        max(a[2], b[2]),
+                        max(a[3], b[3]),
+                    )
+                    pending.pop(index)
+                    changed = True
+                else:
+                    index += 1
+            merged.append(a)
+        pending = merged
+    return pending
+
+
 def plan_crops(
     image: bytes,
     blocks: list[dict],
     *,
     grid: int = 160,
-    threshold: int = 245,
-    min_area: float = 0.0015,
-    min_width: float = 0.03,
-    min_height: float = 0.02,
+    threshold: int | None = None,
+    min_area: float = 0.0004,
+    min_width: float = 0.02,
+    min_height: float = 0.006,
     pad: float = 0.01,
 ) -> list[dict]:
     """Find figure regions that the text layer does not already cover.
+
+    The page background is measured first. A white page, a dark-mode page and a
+    tinted page then share one rule: content is whatever differs from the
+    background by a real margin. The old fixed ``< 245`` test only worked on
+    white paper and missed every shape drawn on a dark or coloured ground.
 
     Returns ``[{"bbox": [x0, y0, x1, y1]}, ...]`` in reading order (top to
     bottom, then left to right). Nothing is cropped here, so the decision is
     cheap and testable without a vision model.
     """
     try:
-        from PIL import Image
+        from PIL import Image, ImageFilter
     except Exception:
         return []
     try:
@@ -130,9 +198,17 @@ def plan_crops(
     width, height = picture.size
     if width <= 0 or height <= 0:
         return []
+    background, dark = _background_level(picture)
     grid_w = max(40, int(grid))
     grid_h = max(30, int(round(height * grid_w / width)))
     thumb = picture.resize((grid_w, grid_h))
+    # Preserve hairlines: a 1-pixel axis or number line can vanish when the
+    # raster is downscaled. Dilating the content colour before thresholding
+    # keeps it, and text regions are masked out anyway.
+    try:
+        thumb = thumb.filter(ImageFilter.MaxFilter(3) if dark else ImageFilter.MinFilter(3))
+    except Exception:
+        pass
     pixels = thumb.load()
 
     # 1. Covered cells from the text layer.
@@ -147,19 +223,36 @@ def plan_crops(
             for x in range(left, right + 1):
                 row[x] = True
 
-    # 2. Content that survives outside the covered regions.
+    # 2. Content that survives outside the covered regions. The margin is
+    # relative to the measured background, with a floor so paper texture and
+    # JPEG noise never count as ink.
+    span = (255 - background) if dark else background
+    margin = max(14, int(round(0.10 * span)))
+    cutoff = background + margin if dark else background - margin
+    if threshold is not None:
+        # Explicit override kept for callers that already know the page type.
+        if dark:
+            content = lambda value: value > int(threshold)
+        else:
+            content = lambda value: value < int(threshold)
+    elif dark:
+        content = lambda value: value > cutoff
+    else:
+        content = lambda value: value < cutoff
     free = [
-        [pixels[x, y] < threshold and not covered[y][x] for x in range(grid_w)]
+        [content(pixels[x, y]) and not covered[y][x] for x in range(grid_w)]
         for y in range(grid_h)
     ]
 
-    # 3. Components, filtered so specks and hairlines are not figures.
+    # 3. Components, merged so a dashed line or an axis with ticks is one crop.
     total = grid_w * grid_h
-    crops: list[dict] = []
+    raw: list[tuple[float, float, float, float]] = []
     for cells in _components(free, grid_w, grid_h):
         if len(cells) < max(1, int(min_area * total)):
             continue
-        x0, y0, x1, y1 = _cell_bbox(cells, grid_w, grid_h)
+        raw.append(_cell_bbox(cells, grid_w, grid_h))
+    crops: list[dict] = []
+    for x0, y0, x1, y1 in _merge_boxes(raw):
         if (x1 - x0) < min_width or (y1 - y0) < min_height:
             continue
         crops.append(

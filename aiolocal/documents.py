@@ -85,6 +85,8 @@ For EACH page, write a section exactly like "Page N" and cover only what is visi
 - tables: transcribe rows and columns as printed, in order;
 - diagrams, charts: describe axes, labels, values, positions and relationships;
 - equations or code: transcribe them exactly; do not solve or complete them;
+- inequalities and symbols: read <, >, ≤ and ≥ from the image, never guess them
+  from a broken text layer;
 - anything a reader would need to find this page again (terms, titles, headings).
 
 Write each fact once, in the place it belongs; do not repeat it in a separate
@@ -99,7 +101,10 @@ splits equations and says nothing about diagrams. Add only what it is missing
 or got wrong:
 - describe each diagram or chart: kind, axes, labels, values, positions;
 - repair table rows and columns when the transcription flattened them;
-- transcribe equations exactly as printed.
+- transcribe equations exactly as printed;
+- if a transcribed line has broken math symbols (stray letters, missing
+  <, >, ≤, ≥ or =), write the correct printed line exactly, including the
+  inequality or equation.
 
 Do not repeat the transcription, add a heading, or write a preamble. If it is
 already complete and correct, reply with exactly: Nothing missing.
@@ -130,8 +135,8 @@ NOTES:
 
 SECTION_PAGES = 8
 SECTION_GROUP = 10
-MAX_SECTION_CHARS = 2200
-MAX_BODY_CHARS = 20_000
+MAX_SECTION_CHARS = 12_000
+MAX_BODY_CHARS = 120_000
 # A PDF text layer shorter than this is treated as absent (page number, watermark,
 # or an empty scan) and the page is sent to the vision model instead.
 MIN_TEXT_LAYER_CHARS = 200
@@ -150,6 +155,9 @@ class PageExtract:
     markdown: str = ""
     needs_vision: bool = False
     native: bool = True
+    # True when at least one page's math text layer is broken, so the whole page
+    # must be re-read from the image instead of trusting the native characters.
+    math_garbled: bool = False
     # Per-page structured result, keyed by page number. Stored alongside the
     # text so ``document.block`` can return one exact run later.
     pages: dict[int, PageResult] = field(default_factory=dict)
@@ -549,11 +557,30 @@ class DocumentAnalyzer:
                 vgsp_handled = parser_mode == "vgsp" and extracted.native
                 if vgsp_handled:
                     source = "text+vgsp"
-                if extracted.needs_vision and not vgsp_handled:
+                # A broken math text layer needs a full re-read, not the short
+                # "add what is missing" pass: the native characters are wrong,
+                # so only the page image has the real inequality/equation.
+                force_full = bool(extracted.math_garbled)
+                if (extracted.needs_vision and not vgsp_handled) or force_full:
                     images = self._render_pages(job.path, start, end, settings.document_dpi)
                     if not images:
                         raise DocumentError(f"could not render pages {start}-{end}")
-                    if extracted.native and text.strip():
+                    if force_full:
+                        try:
+                            text = self._vision_batch(
+                                settings, job.model, job.title, start, end, images
+                            )
+                            source = "vision-math"
+                        except DocumentError:
+                            # Keep the native reading rather than fail the job;
+                            # the visual notes pass still repairs what it can.
+                            notes = self._vision_notes(
+                                settings, job.model, job.title, start, images[0], text
+                            )
+                            if notes and "nothing missing" not in notes.lower():
+                                text = f"{text}\n\n**Visual notes.** {notes}"
+                            source = "text+vision"
+                    elif extracted.native and text.strip():
                         notes = self._vision_notes(
                             settings, job.model, job.title, start, images[0], text
                         )
@@ -702,6 +729,7 @@ class DocumentAnalyzer:
         parts: list[str] = []
         pages: dict[int, PageResult] = {}
         needs = False
+        math_garbled = False
         try:
             for index in range(first - 1, last):
                 page_no = index + 1
@@ -728,6 +756,8 @@ class DocumentAnalyzer:
                 pages[page_no] = result
                 if needs_vision(result, vision_mode):
                     needs = True
+                if bool((result.flags or {}).get("math_garbled")):
+                    math_garbled = True
                 parts.append(markdown)
         except Exception:
             return PageExtract(native=False, needs_vision=True)
@@ -737,7 +767,10 @@ class DocumentAnalyzer:
         if needs and len(combined) < MIN_TEXT_LAYER_CHARS:
             # Too little text to be trusted: read the whole page from the image.
             return PageExtract(native=False, needs_vision=True)
-        return PageExtract(markdown=combined, needs_vision=needs, native=True, pages=pages)
+        return PageExtract(
+            markdown=combined, needs_vision=needs, native=True, pages=pages,
+            math_garbled=math_garbled,
+        )
 
     def _vgsp_pass(
         self,
@@ -886,7 +919,7 @@ class DocumentAnalyzer:
                     (job.summary_id,),
                 ).fetchall()
             notes = [(int(r["page_no"]), int(r["page_no"]), r["text"]) for r in rows]
-        text = "\n\n".join(f"### Pages {a}-{b}\n{t}" for a, b, t in notes)[:12_000]
+        text = "\n\n".join(f"### Pages {a}-{b}\n{t}" for a, b, t in notes)[:60_000]
         prompt = PARTIAL_PROMPT.format(
             done=pages, total=max(job.pages_total, pages), notes=text
         )
@@ -904,7 +937,7 @@ class DocumentAnalyzer:
             if job.pages_total > pages
             else ""
         )
-        return header + text[:4000] + missing + "\n"
+        return header + text[:20_000] + missing + "\n"
 
     def _store_pages(
         self,
@@ -971,8 +1004,8 @@ class DocumentAnalyzer:
                            tokens=excluded.tokens, complete=excluded.complete,
                            created_at=excluded.created_at""",
                     (
-                        job.summary_id, page_no, page_text[:2000],
-                        prev_summary[:800] if prev_summary else None,
+                        job.summary_id, page_no, page_text,
+                        prev_summary if prev_summary else None,
                         estimate_tokens(page_text), 1, now_ms(),
                     ),
                 )
@@ -1023,10 +1056,18 @@ class DocumentAnalyzer:
         ordinal = 0
         for start in range(1, job.pages_total + 1, SECTION_PAGES):
             end = min(job.pages_total, start + SECTION_PAGES - 1)
-            collected = [by_page[n] for n in range(start, end + 1) if by_page.get(n)]
+            collected = [
+                (n, by_page[n]) for n in range(start, end + 1) if by_page.get(n)
+            ]
             if not collected:
                 continue
-            summary = _section_summary(start, end, collected)
+            # One line per page, so a section covers every page in its range.
+            summary = _section_summary(
+                start,
+                end,
+                [text for _, text in collected],
+                pages=[page for page, _ in collected],
+            )
             sections.append((1, ordinal, start, end, summary))
             ordinal += 1
         # A second level keeps very long documents navigable without a giant map.
@@ -1037,7 +1078,7 @@ class DocumentAnalyzer:
                 start = group[0][2]
                 end = group[-1][3]
                 text = _section_summary(
-                    start, end, [g[4] for g in group], limit=1800
+                    start, end, [g[4] for g in group], limit=0
                 )
                 sections.append((2, group_ordinal, start, end, text))
                 group_ordinal += 1
@@ -1169,13 +1210,9 @@ class DocumentAnalyzer:
         ]
         shown = 0
         for row in top:
-            if shown >= 40:
-                break
-            summary = " ".join(str(row["summary"]).split())[:180]
+            summary = " ".join(str(row["summary"]).split())[:600]
             parts.append(f"- Pages {int(row['page_from'])}-{int(row['page_to'])}: {summary}")
             shown += 1
-        if len(top) > shown:
-            parts.append(f"- … {len(top) - shown} more sections are searchable by page.")
         body = "\n".join(parts)
         if len(body) > MAX_BODY_CHARS:
             body = body[: MAX_BODY_CHARS - 40] + "\n… page map truncated"
@@ -1455,11 +1492,31 @@ def _split_page_text(text: str, first: int, last: int) -> dict[int, str]:
 
 
 def _section_summary(
-    start: int, end: int, texts: list[str], *, limit: int = MAX_SECTION_CHARS
+    start: int,
+    end: int,
+    texts: list[str],
+    *,
+    pages: list[int] | None = None,
+    limit: int = MAX_SECTION_CHARS,
 ) -> str:
-    body = " ".join(" ".join(t.split())[:420] for t in texts)
-    body = body[:limit].strip()
-    return f"Pages {start}-{end}: {body}"
+    """A section note that represents every page in the range.
+
+    The old version joined the first 420 characters of each page and then cut
+    the whole result at 2 200 characters, so a later page in the range could
+    disappear completely. Each page now gets its own line, and truncation is
+    per line rather than a global cut.
+    """
+    lines: list[str] = []
+    for index, text in enumerate(texts):
+        cleaned = " ".join((text or "").split())
+        if not cleaned:
+            continue
+        label = f"Page {pages[index]}: " if pages and index < len(pages) else ""
+        lines.append(label + cleaned[:1200])
+    body = "\n".join(lines)
+    if limit and len(body) > limit:
+        body = body[:limit].rstrip() + " \u2026"
+    return f"Pages {start}-{end}:\n{body}"
 
 
 def _page_text(path: str, first: int, last: int) -> str | None:

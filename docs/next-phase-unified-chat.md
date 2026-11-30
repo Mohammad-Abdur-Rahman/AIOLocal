@@ -174,7 +174,7 @@ OpenCode. Three states per group, stored per conversation:
 | --- | --- | --- |
 | `on` | no rule | tool in catalog, call works |
 | `soft_off` | `execute.before` hook throws a plain `Error`; OpenCode turns it into `Tool.Error` | tool in catalog, call returns a friendly message |
-| `hard_off` | intended: deny rule `{action, resource:"*", effect:"deny"}` | intended: tool absent from catalog. **Not implemented**; the plugin refuses it like `soft_off` until the conversation-to-session permission bridge exists. |
+| `hard_off` | deny rule `{action, resource:"*", effect:"deny"}` pushed to the session | tool absent from catalog |
 
 Default: every group `on` except `websearch` (`soft_off`). `bash`/`edit` do not
 need a checklist state: OpenCode's own agent policy already asks before a write
@@ -184,13 +184,13 @@ or a command, and the checklist only models what the user can switch off.
   is off**, it just gets a clean refusal text. This is why `websearch: false`
   must **not** be written to the OpenCode config (§0, and §4).
 - `hard_off` exists because some users genuinely want the tool gone; it is the
-  only state that would shrink the catalog. Today it is a documented promise,
-  not behaviour.
-- The permission bridge that would apply `hard_off` live is
-  `PATCH /api/session/:id {permissions}`. The AIO conversation id can be stored
-  in the session's `metadata` (`aio_conversation`); until that bridge exists the
-  plugin falls back to the OpenCode session id, which is also what the Code
-  view panel uses.
+  only state that shrinks the catalog. It is enforced live: the checklist emits
+  one deny rule per pattern and `CodeWorkspace.apply_permissions()` PATCHes the
+  session at `/code/start`, `/code/embed` and on every checklist change.
+- The permission bridge is `PATCH /api/session/:id {permissions}`. The delegated
+  chat session carries the AIO conversation id in `metadata.aio_conversation`, so
+  the same rules follow the chat; the Code view panel uses its OpenCode session
+  id, which is the same surface the plugin reads.
 
 **Storage.** A `conversation_tools` table: `(conversation_id, group_name, state,
 updated_at)`. Written by `POST /api/v1/tools/state`, read by the plugin. Absent
@@ -299,9 +299,10 @@ Goal: diagrams, tables and structure accurate; every individual text run
 inspectable; tree memory unaffected in shape.
 
 **Implemented today:** the default `native` parser, Docling JSON, the MinerU
-`zip`/`middle_json` adapter, and a per-block merge with bbox IOU and
-`source`/`confidence` provenance. VGSP (the delta-vision crop → VLM step) is
-**not implemented** and remains opt-in work; `native` stays the default.
+`zip`/`middle_json` adapter, a per-block merge with bbox IOU and
+`source`/`confidence` provenance, and the opt-in VGSP crop step
+(`document_vision_mode = vgsp`). `native` stays the default until the VGSP golden
+pages are signed off.
 
 Per page:
 
@@ -331,10 +332,10 @@ Per page:
 - `document.block(doc_id, n, block_id)` → exact text of one run (native box) or
   one crop description (vision), never a re-summary.
 
-**Status.** Only `GET /api/v1/documents/{id}/pages` exists today: it returns
-stored page text, not blocks. The three calls above need the per-block payload
-that step 7 (§7, item 2) describes; until it is stored, the model can read a
-whole page but cannot address one text run inside it.
+**Status.** `GET /documents/{id}/outline`, `GET /documents/{id}/pages/{n}` and
+`GET /documents/{id}/pages/{n}/blocks/{block_id}` read the per-block payload
+stored in `document_pages.layout`, so the model can address one exact text run
+(or one figure description) instead of re-summarising the page.
 
 All three would read the same `document_pages` rows the tree is built from, so
 inspection and memory cannot disagree.
@@ -366,12 +367,12 @@ rollup fan-out 3 (`tree.py:485+`). Required changes:
 2. **P0-2** MinerU `mineru-kit … -f zip`; zip reader test — **done**.
 3. **P0-3** block-level merge; provenance — **done**.
 4. **P0-4** node invalidation on re-parse — **done**.
-5. AIO plugin + MCP config in `write_config()` — **done for the checklist**.
-   The unified chat turn that delegates to OpenCode and the end-to-end
-   `read` → REA → refused `websearch` test are **not done**.
-6. Checklist table + Code-view panel — **done** (toggle and reload work; a
-   live OpenCode E2E test is still missing).
-7. VGSP pipeline behind `parser = "vgsp"` — **not started**; `native` remains
-   the default until the golden pages pass.
+5. AIO plugin + MCP config in `write_config()` — **done**; the unified chat turn
+   delegates to OpenCode and falls back to the direct model path when it is
+   stopped.
+6. Checklist table + Code-view panel — **done**, including live `hard_off`
+   catalog removal.
+7. VGSP pipeline behind `document_vision_mode = vgsp` — **done and opt-in**;
+   `native` remains the default.
 
 Author: Mohammad Abdur Rahman. No push, tag or release until asked.

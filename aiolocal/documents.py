@@ -35,6 +35,7 @@ import httpx
 
 from .config import Paths, Settings, SettingsStore
 from .db import Database, now_ms
+from . import vgsp
 from .extract import (
     blocks_for,
     flags_for,
@@ -106,6 +107,18 @@ already complete and correct, reply with exactly: Nothing missing.
 TRANSCRIPTION:
 {native}"""
 
+VGSP_CROP_PROMPT = """This is one cropped region from page {page} of a PDF. The page's
+prose has already been transcribed; only this region was not covered by text.
+
+Answer with one JSON object and nothing else:
+{{"kind": "chart|diagram|photo|table-fragment|other", "title": "short label",
+  "description": "what is visible: axes, labels, values, arrows, relative positions",
+  "labels": ["exact text read inside the region"], "confidence": 0.0-1.0}}
+
+Transcribe every visible label, number and axis tick exactly; do not solve, infer
+or add anything that is not printed. If the region is blank or unreadable, use
+kind "other" and say so."""
+
 PARTIAL_PROMPT = """This document analysis was interrupted after {done} of {total} pages.
 
 Summarise only the notes below. Do not invent or infer content for the missing
@@ -137,6 +150,9 @@ class PageExtract:
     markdown: str = ""
     needs_vision: bool = False
     native: bool = True
+    # Per-page structured result, keyed by page number. Stored alongside the
+    # text so ``document.block`` can return one exact run later.
+    pages: dict[int, PageResult] = field(default_factory=dict)
 
 
 @dataclass
@@ -523,9 +539,17 @@ class DocumentAnalyzer:
                 extracted = self._extract_text(
                     job.path, start, end, vision_mode=settings.document_vision_mode
                 )
+                parser_mode = (settings.document_vision_mode or "auto").strip().lower()
+                if parser_mode == "vgsp":
+                    extracted = self._vgsp_pass(settings, job, start, end, extracted)
                 text = extracted.markdown
                 source = "text"
-                if extracted.needs_vision:
+                # VGSP already described the figures on a native page, so the
+                # expensive whole-page picture pass is redundant there.
+                vgsp_handled = parser_mode == "vgsp" and extracted.native
+                if vgsp_handled:
+                    source = "text+vgsp"
+                if extracted.needs_vision and not vgsp_handled:
                     images = self._render_pages(job.path, start, end, settings.document_dpi)
                     if not images:
                         raise DocumentError(f"could not render pages {start}-{end}")
@@ -541,7 +565,10 @@ class DocumentAnalyzer:
                             settings, job.model, job.title, start, end, images
                         )
                         source = "vision"
-                self._store_pages(job, start, end, text, settings.embed_dim)
+                self._store_pages(
+                    job, start, end, text, settings.embed_dim,
+                    layouts={page_no: page.layout_json() for page_no, page in extracted.pages.items()},
+                )
                 job.pages_done = end
                 job.batches_done = (end + step - 1) // step
                 job.state = "running"
@@ -673,6 +700,7 @@ class DocumentAnalyzer:
             return PageExtract(native=False, needs_vision=True)
         running = self._running_furniture_for(path, pdf)
         parts: list[str] = []
+        pages: dict[int, PageResult] = {}
         needs = False
         try:
             for index in range(first - 1, last):
@@ -697,6 +725,7 @@ class DocumentAnalyzer:
                     blocks=blocks,
                     flags=flags_for(layout, blocks),
                 )
+                pages[page_no] = result
                 if needs_vision(result, vision_mode):
                     needs = True
                 parts.append(markdown)
@@ -708,7 +737,67 @@ class DocumentAnalyzer:
         if needs and len(combined) < MIN_TEXT_LAYER_CHARS:
             # Too little text to be trusted: read the whole page from the image.
             return PageExtract(native=False, needs_vision=True)
-        return PageExtract(markdown=combined, needs_vision=needs, native=True)
+        return PageExtract(markdown=combined, needs_vision=needs, native=True, pages=pages)
+
+    def _vgsp_pass(
+        self,
+        settings: Settings,
+        job: DocumentJob,
+        first: int,
+        last: int,
+        extracted: PageExtract,
+    ) -> PageExtract:
+        """Delta-vision pass: describe only regions the text layer did not cover.
+
+        The native reading is kept; figures found in the leftover raster become
+        blocks with a caption and provenance. Any per-page failure leaves that
+        page on the native path, so VGSP can only add detail, never lose text.
+        """
+        if not extracted.pages:
+            return extracted
+        changed = False
+        for page_no in sorted(extracted.pages):
+            page = extracted.pages[page_no]
+            try:
+                images = self._render_pages(
+                    job.path, page_no, page_no, settings.document_dpi
+                )
+            except Exception:
+                continue
+            if not images:
+                continue
+            try:
+                crops = vgsp.plan_crops(images[0], page.blocks)
+            except Exception:
+                crops = []
+            if not crops:
+                continue
+            descriptions: list[dict | None] = []
+            for crop in crops:
+                crop_image = vgsp.crop_bytes(images[0], crop["bbox"])
+                if not crop_image:
+                    descriptions.append(None)
+                    continue
+                descriptions.append(
+                    self._vision_crop(settings, job.model, page_no, crop_image)
+                )
+            if not any(descriptions):
+                continue
+            extracted.pages[page_no] = vgsp.attach_figures(page, crops, descriptions)
+            changed = True
+        if not changed:
+            return extracted
+        combined = "\n\n".join(
+            extracted.pages[page_no].markdown
+            for page_no in sorted(extracted.pages)
+            if extracted.pages[page_no].markdown.strip()
+        ).strip()
+        return PageExtract(
+            markdown=combined or extracted.markdown,
+            needs_vision=extracted.needs_vision,
+            native=extracted.native,
+            pages=extracted.pages,
+        )
 
     def _pages_done(self, document_id: str) -> int:
         """Number of contiguous pages stored from page 1 upward.
@@ -818,9 +907,16 @@ class DocumentAnalyzer:
         return header + text[:4000] + missing + "\n"
 
     def _store_pages(
-        self, job: DocumentJob, first: int, last: int, text: str, embed_dim: int
+        self,
+        job: DocumentJob,
+        first: int,
+        last: int,
+        text: str,
+        embed_dim: int,
+        layouts: dict[int, str] | None = None,
     ) -> None:
         pieces = _split_page_text(text, first, last)
+        layouts = layouts or {}
         tree_id = ""
         if self.trees is not None:
             try:
@@ -854,11 +950,15 @@ class DocumentAnalyzer:
                 if not page_text:
                     continue
                 c.execute(
-                    """INSERT INTO document_pages(document_id, page_no, text, tokens, created_at)
-                       VALUES(?,?,?,?,?)
+                    """INSERT INTO document_pages(document_id, page_no, text, tokens, layout, created_at)
+                       VALUES(?,?,?,?,?,?)
                        ON CONFLICT(document_id, page_no) DO UPDATE SET
-                           text=excluded.text, tokens=excluded.tokens, created_at=excluded.created_at""",
-                    (job.summary_id, page_no, page_text, estimate_tokens(page_text), now_ms()),
+                           text=excluded.text, tokens=excluded.tokens,
+                           layout=excluded.layout, created_at=excluded.created_at""",
+                    (
+                        job.summary_id, page_no, page_text, estimate_tokens(page_text),
+                        layouts.get(page_no) or "{}", now_ms(),
+                    ),
                 )
                 # Append-only rolling note: page N carries page N-1's note so a
                 # later summary does not need to re-read pages 1..N-1.
@@ -1289,6 +1389,49 @@ class DocumentAnalyzer:
         except Exception:
             return ""
         return str(content).strip()[:8000]
+
+    def _vision_crop(
+        self, settings: Settings, model: str, page_no: int, image: bytes
+    ) -> dict | None:
+        """Describe one VGSP crop. Returns ``None`` when the model is unavailable.
+
+        A crop is cheap and small, so a failure here must never fail the whole
+        page: the native text stays and only the figure description is skipped.
+        """
+        encoded = base64.b64encode(image).decode("ascii")
+        payload = {
+            "model": model,
+            "messages": [
+                {"role": "system", "content": VISION_SYSTEM},
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "text",
+                            "text": VGSP_CROP_PROMPT.format(page=page_no),
+                        },
+                        {
+                            "type": "image_url",
+                            "image_url": {"url": f"data:image/jpeg;base64,{encoded}"},
+                        },
+                    ],
+                },
+            ],
+            "temperature": 0.1,
+            "max_tokens": 500,
+            "stream": False,
+            "chat_template_kwargs": {"enable_thinking": False},
+        }
+        url = api_url(settings.upstream_base_url, "chat/completions")
+        try:
+            with self._client(settings) as client:
+                response = client.post(url, json=payload)
+            if response.status_code >= 400:
+                return None
+            content = response.json()["choices"][0]["message"].get("content") or ""
+        except Exception:
+            return None
+        return vgsp.parse_description(str(content)) or None
 
 
 def _split_page_text(text: str, first: int, last: int) -> dict[int, str]:

@@ -34,7 +34,7 @@ def test_schema_has_tree_scope_and_task_tables(tmp_path: Path):
         assert table in names
     with db.read() as c:
         version = int(c.execute("PRAGMA user_version").fetchone()[0])
-    assert version == SCHEMA_VERSION == 7
+    assert version == SCHEMA_VERSION == 8
 
 
 def test_old_database_is_upgraded_in_place(tmp_path: Path):
@@ -53,6 +53,32 @@ def test_old_database_is_upgraded_in_place(tmp_path: Path):
         version = int(c.execute("PRAGMA user_version").fetchone()[0])
     assert "tree_nodes" in names
     assert "conversation_documents" in names
+    assert version == SCHEMA_VERSION
+
+
+def test_a_v7_database_gains_the_block_layout_column(tmp_path: Path):
+    path = tmp_path / "v7.db"
+    conn = sqlite3.connect(path)
+    conn.execute(
+        "CREATE TABLE document_pages (document_id TEXT NOT NULL, page_no INTEGER NOT NULL,"
+        " text TEXT NOT NULL, tokens INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL,"
+        " PRIMARY KEY (document_id, page_no))"
+    )
+    conn.execute("INSERT INTO document_pages VALUES('d1',1,'hello',1,1)")
+    conn.execute("PRAGMA user_version=7")
+    conn.commit()
+    conn.close()
+
+    db = Database(path)
+    with db.read() as c:
+        columns = {str(r[1]) for r in c.execute("PRAGMA table_info(document_pages)")}
+        row = c.execute(
+            "SELECT text, layout FROM document_pages WHERE document_id='d1'"
+        ).fetchone()
+        version = int(c.execute("PRAGMA user_version").fetchone()[0])
+    assert "layout" in columns
+    assert row[0] == "hello"
+    assert row[1] == "{}"
     assert version == SCHEMA_VERSION
 
 

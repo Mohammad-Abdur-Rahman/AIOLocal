@@ -538,3 +538,51 @@ def test_a_bulk_document_job_streams_an_acknowledgement_and_starts_a_task(env):
     assert len(tasks) == 1
     assert tasks[0]["id"] == task_id
     assert tasks[0]["total_units"] == 24
+
+def test_document_inspection_returns_exact_blocks(env):
+    db = env["app"].state.ctx.db
+    document_id = store.insert_summary(
+        db,
+        title="Document: Blocks",
+        body="# Blocks",
+        topic_slug="documents",
+        kind="document",
+        source="document",
+    )
+    layout = {
+        "source": "native",
+        "flags": {"needs_vision": False},
+        "blocks": [
+            {"kind": "heading", "text": "Chapter 1", "page_no": 1, "bbox": [10, 10, 200, 40]},
+            {"kind": "text", "text": "Exact run one.", "page_no": 1, "bbox": [10, 50, 300, 70]},
+            {"kind": "figure", "area": 0.2, "page_no": 1},
+        ],
+    }
+    with db.write() as c:
+        c.execute(
+            """INSERT INTO document_pages(document_id, page_no, text, tokens, layout, created_at)
+               VALUES(?,?,?,?,?,?)""",
+            (document_id, 1, "Chapter 1\nExact run one.", 6, json.dumps(layout), 1),
+        )
+
+    base = f"/api/v1/documents/{document_id}"
+    outline = env["client"].get(f"{base}/outline", headers=hdr(env))
+    assert outline.status_code == 200, outline.text
+    data = outline.json()
+    assert data["pages_total"] == 1
+    assert data["blocks_total"] == 3
+    assert data["pages"][0]["blocks"] == 3
+
+    page = env["client"].get(f"{base}/pages/1", headers=hdr(env)).json()
+    # Figures are skipped by default so a text reader gets only text runs.
+    assert [b["block_id"] for b in page["blocks"]] == ["b1", "b2"]
+
+    with_figures = env["client"].get(f"{base}/pages/1?blocks=all", headers=hdr(env)).json()
+    assert [b["kind"] for b in with_figures["blocks"]] == ["heading", "text", "figure"]
+
+    block = env["client"].get(f"{base}/pages/1/blocks/b2", headers=hdr(env)).json()
+    assert block["text"] == "Exact run one."
+    assert block["block"]["bbox"] == [10, 50, 300, 70]
+
+    missing = env["client"].get(f"{base}/pages/1/blocks/b9", headers=hdr(env))
+    assert missing.status_code == 404

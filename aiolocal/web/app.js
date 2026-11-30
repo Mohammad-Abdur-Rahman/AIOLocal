@@ -16,6 +16,7 @@
     streaming: false,
     controller: null,
     chatImage: null,
+    chatTools: false,
     chatDocJob: null,
     chatDocTimer: null,
     chatTask: null,
@@ -618,6 +619,17 @@
     }
   }
 
+  function setChatTools(on) {
+    state.chatTools = Boolean(on);
+    const button = $("#chat-tools");
+    if (!button) return;
+    button.textContent = state.chatTools ? "Tools: on" : "Tools: off";
+    button.classList.toggle("primary", state.chatTools);
+    button.title = state.chatTools
+      ? "This turn runs in OpenCode: it can read and edit files, run commands and call REA."
+      : "Send this turn straight to the local model.";
+  }
+
   async function sendMessage() {
     const promptEl = $("#prompt");
     const image = state.chatImage;
@@ -687,6 +699,7 @@
     };
     const knowledge = $("#chat-knowledge") ? $("#chat-knowledge").value : "";
     if (knowledge) headers["X-AIO-Knowledge"] = knowledge;
+    if (state.chatTools) headers["X-AIO-Code"] = "1";
 
     try {
       const res = await fetch("/v1/chat/completions", {
@@ -2461,25 +2474,39 @@
   function renderCodeTools(data) {
     const groups = data.groups || [];
     const on = groups.filter((group) => group.state === "on").length;
+    const hidden = groups.filter((group) => group.state === "hard_off").length;
     const badge = $("#code-tools-state");
-    badge.textContent = `${on} of ${groups.length} groups on`;
+    badge.textContent = `${on} of ${groups.length} groups on${hidden ? ` · ${hidden} hidden` : ""}`;
     badge.className = on === groups.length ? "tag ok" : on === 0 ? "tag err" : "tag warn";
     const list = $("#code-tools-list");
     if (!groups.length) {
       list.innerHTML = '<p class="muted small">No tool groups reported.</p>';
       return;
     }
-    list.innerHTML = groups.map((group) => `
+    list.innerHTML = groups.map((group) => {
+      const state = group.state || "on";
+      const note = state === "hard_off"
+        ? ' <span class="tag warn">hidden</span>'
+        : state === "soft_off" ? ' <span class="tag">refused</span>' : "";
+      return `
       <label class="tool-row">
-        <input type="checkbox" data-tool-group="${escapeHtml(group.name)}" ${group.state === "on" ? "checked" : ""}>
+        <input type="checkbox" data-tool-group="${escapeHtml(group.name)}" data-tool-state="${escapeHtml(state)}" ${state === "on" ? "checked" : ""}>
         <span class="tool-copy">
-          <strong>${escapeHtml(group.label)}</strong>
+          <strong>${escapeHtml(group.label)}${note}</strong>
           <span class="muted small">${escapeHtml(group.description || "")}</span>
         </span>
-      </label>`).join("");
+      </label>`;
+    }).join("");
     list.querySelectorAll("input[data-tool-group]").forEach((box) => {
-      box.addEventListener("change", () => {
-        setCodeToolGroup(box.dataset.toolGroup, box.checked ? "on" : "soft_off");
+      if (box.dataset.toolState === "hard_off") box.indeterminate = true;
+      box.addEventListener("click", (event) => {
+        const current = box.dataset.toolState || "on";
+        // A plain click is the safe off: the tool stays visible and answers
+        // with a sentence. Shift-click hides it from the model entirely.
+        const next = event.shiftKey
+          ? current === "hard_off" ? "on" : "hard_off"
+          : current === "on" ? "soft_off" : "on";
+        setCodeToolGroup(box.dataset.toolGroup, next);
       });
     });
   }
@@ -2511,7 +2538,8 @@
         body: { conversation: session, group, state: nextState },
       });
       renderCodeTools(payload.data || {});
-      toast(`${group} turned ${nextState === "on" ? "on" : "off"}.`);
+      const word = nextState === "on" ? "on" : nextState === "hard_off" ? "hidden from the model" : "off (tool kept, calls refused)";
+      toast(`${group} turned ${word}.`);
     } catch (err) {
       toast(err.message, true);
       await refreshCodeTools(session);
@@ -3302,6 +3330,7 @@
     $("#custom-model-list").addEventListener("click", customActions);
     $("#modal-body").addEventListener("click", customActions);
     $("#chat-model").addEventListener("change", () => saveChatModel($("#chat-model").value));
+    $("#chat-tools").addEventListener("click", () => setChatTools(!state.chatTools));
     $("#img-model").addEventListener("change", () => saveImageChoice("image_model", $("#img-model").value));
     $("#img-edit-model").addEventListener("change", () => saveImageChoice("image_edit_model", $("#img-edit-model").value));
     $("#ovms-start").addEventListener("click", async () => {

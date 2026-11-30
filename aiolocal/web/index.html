@@ -137,6 +137,7 @@
             <button type="button" id="chat-attach" class="btn ghost small" title="Attach an image for a vision model">Attach image</button>
             <button type="button" id="chat-add-document" class="btn ghost small" title="Read every PDF page with the main vision model and save the result to memory">Add document</button>
             <button type="button" id="chat-doc-scope-toggle" class="btn ghost small" title="Choose which analysed documents this chat may use">Document memory</button>
+            <button type="button" id="chat-tools" class="btn ghost small" title="Send this turn straight to the local model">Tools: off</button>
             <select id="chat-knowledge" class="compact-select" aria-label="Knowledge collection for this message" title="Reference the knowledge base for this message only">
               <option value="">Knowledge: off</option>
               <option value="auto">Auto (route by folder)</option>
@@ -420,7 +421,7 @@
           <h2>Session tools</h2>
           <span id="code-tools-state" class="tag">not connected</span>
         </div>
-        <p class="muted small">What this OpenCode session may use. Turning a group off keeps its tools in the catalog and returns a readable refusal, so the model can adapt instead of losing the tool.</p>
+        <p class="muted small">What this OpenCode session may use. Turning a group off keeps its tools in the catalog and returns a readable refusal, so the model can adapt instead of losing the tool. Shift-click a group to hide it from the model entirely.</p>
         <div id="code-tools-list" class="tools-list">
           <p class="muted small">Start OpenCode to load its tool checklist.</p>
         </div>
@@ -662,6 +663,7 @@
         <label>Document vision mode<select id="set-doc-vision-mode">
           <option value="auto">auto</option>
           <option value="all">all</option>
+          <option value="vgsp">vgsp (crop figures only)</option>
           <option value="off">off</option>
         </select></label>
 

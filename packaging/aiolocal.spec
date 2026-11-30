@@ -19,6 +19,7 @@ hiddenimports = collect_submodules("uvicorn") + [
     "aiolocal.images",
     "aiolocal.models",
     "aiolocal.documents",
+    "aiolocal.vgsp",
     "aiolocal.photogimp",
     "aiolocal.memory.semantic",
 ]

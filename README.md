@@ -106,7 +106,10 @@ listed just as plainly.
 | Windows build (PyInstaller onedir) and Linux source build | ✅ |
 | Independent Knowledge library (separate DB, FTS5 + vectors, nested folders, automatic routing, inbox, opt-in per message) | ✅ |
 | Code workspace (OpenCode lifecycle + workspace preview) | ✅ |
-| Session tools checklist: six tool groups (coding, REA, web search, memory, documents, images) switched per OpenCode session, with a readable refusal instead of a hidden tool | ✅ |
+| Session tools checklist: six tool groups switched per conversation (`on`, readable `soft_off`, catalog-removing `hard_off`) | ✅ |
+| Unified chat turn: the chat can hand a turn to the embedded OpenCode session (file tools, REA over MCP, shared web search) | ✅ |
+| Per-block document inspection: outline, page blocks and the exact text run inside one bbox | ✅ |
+| VGSP parser (opt-in): delta-vision crops of uncovered figures, described once and stored as figure blocks | ✅ |
 | Reverse engineering (REA MCP stdio client, tool console, lifecycle; also exposed to OpenCode as a native MCP server) | ✅ |
 | Embedded GIMP dock (Win32 host + embed + external fallback) | ✅ |
 | GIMP diagnostics: log capture, plugin port/weight checks, model-list repair | ✅ |

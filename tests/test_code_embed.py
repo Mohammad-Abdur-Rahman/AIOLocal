@@ -93,6 +93,10 @@ def test_config_installs_the_checklist_plugin_with_loopback_options(tmp_path: Pa
     assert "ctx.session.get({ sessionID })" in source
     assert '"X-AIO-Token": apiKey' in source
     assert "ctx.tool.Error" not in source
+    # Search is proxied to AIO so both surfaces use one backend.
+    assert "ctx.websearch.transform" in source
+    assert "/api/v1/web/search" in source
+    assert 'editor.default.set("aio.local")' in source
 
 
 def test_workspace_status_reports_isolation(tmp_path: Path):
@@ -225,3 +229,52 @@ def test_ensure_session_creates_one_when_the_list_is_empty(tmp_path: Path):
 
     assert session_id == "ses_new"
     assert seen["body"] == {"title": "Workspace", "location": {"directory": str(target)}}
+
+
+def test_apply_permissions_patches_the_session(tmp_path: Path):
+    paths = Paths.create(tmp_path / "data")
+    store = SettingsStore(paths)
+    store.save(Settings())
+    workspace = CodeWorkspace(paths, store, base_url="http://127.0.0.1:7317")
+    workspace._process = SimpleNamespace(poll=lambda: None)
+    workspace._password = "secret value"
+    workspace._session_id = "ses_tools"
+    seen = {}
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_PATCH(self):
+            length = int(self.headers.get("Content-Length", 0))
+            seen["path"] = self.path
+            seen["auth"] = self.headers.get("Authorization")
+            seen["body"] = json.loads(self.rfile.read(length).decode("utf-8"))
+            self.send_response(204)
+            self.end_headers()
+
+        def log_message(self, *args):
+            pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        workspace._port = server.server_address[1]
+        rule = {"action": "websearch", "resource": "*", "effect": "deny"}
+        assert workspace.apply_permissions([rule]) is True
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
+
+    assert seen["path"] == "/api/session/ses_tools"
+    assert seen["body"] == {"permissions": [rule]}
+    expected = base64.b64encode(b"opencode:secret value").decode("ascii")
+    assert seen["auth"] == f"Basic {expected}"
+
+
+def test_apply_permissions_is_a_noop_when_stopped(tmp_path: Path):
+    paths = Paths.create(tmp_path / "data")
+    store = SettingsStore(paths)
+    store.save(Settings())
+    workspace = CodeWorkspace(paths, store, base_url="http://127.0.0.1:7317")
+    # No process and no session: there is nothing to update, and it must not raise.
+    assert workspace.apply_permissions([{"action": "read", "resource": "*", "effect": "deny"}]) is False

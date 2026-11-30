@@ -8,6 +8,7 @@ needing the control API.
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import platform
 import re
@@ -1191,6 +1192,7 @@ async def code_start(request: Request):
             "OpenCode could not be started. Check that its executable exists and that the port is free.",
             "code_error",
         )
+    await run_in_threadpool(_sync_code_permissions, ctx, result.get("session", ""))
     ctx.bus.publish("code_status", {"running": True, "port": result.get("port")})
     return result
 
@@ -1225,6 +1227,7 @@ async def code_embed(request: Request):
             "OpenCode could not be started. Check that its executable exists and that the port is free.",
             "code_error",
         )
+    await run_in_threadpool(_sync_code_permissions, ctx, status.get("session", ""))
     return {
         "ok": True,
         "running": status["running"],
@@ -1315,6 +1318,21 @@ async def code_read_file(request: Request, path: str = ""):
 
 
 # ------------------------------------------------------------------------- tools
+def _sync_code_permissions(ctx, conversation: str) -> bool:
+    """Mirror a conversation's hard-off groups onto the embedded OpenCode session.
+
+    Only the session AIO owns is touched. A checklist decision for a different
+    conversation is still stored, and the plugin enforces it at call time; there
+    is simply no OpenCode session in this process to update for it.
+    """
+    if not ctx.code_ws:
+        return False
+    session = ctx.code_ws.session_id()
+    if not session or (conversation and conversation != session):
+        return False
+    return ctx.code_ws.apply_permissions(tools.rules(ctx.db, session), session)
+
+
 @router.get("/tools/state")
 async def tools_state(request: Request, conversation: str = "", tool: str = ""):
     """The checklist for one conversation, plus each tool's effective state."""
@@ -1348,6 +1366,9 @@ async def tools_set_state(request: Request):
         tools.set_state(ctx.db, conversation, group, body.get("state"))
     except tools.ToolsError as exc:
         return _err(400, str(exc), "invalid_state")
+    from starlette.concurrency import run_in_threadpool
+
+    await run_in_threadpool(_sync_code_permissions, ctx, conversation)
     return {"ok": True, "data": tools.snapshot(ctx.db, conversation)}
 
 
@@ -1692,6 +1713,165 @@ async def document_pages(
             {"page_no": int(r["page_no"]), "text": str(r["text"]), "tokens": int(r["tokens"] or 0)}
             for r in rows
         ],
+    }
+
+
+def _stored_layout(layout_text: str) -> dict:
+    """Parse one stored page layout and give each block a stable id.
+
+    Ids are positional (``b1``, ``b2`` ...) because the extractor has no notion
+    of a persistent block id; the page and its layout are written together, so a
+    position within the page is stable for the life of that row.
+    """
+    try:
+        payload = json.loads(layout_text or "{}")
+    except (TypeError, ValueError):
+        payload = {}
+    blocks: list[dict] = []
+    for index, block in enumerate(payload.get("blocks") or [], start=1):
+        if not isinstance(block, dict):
+            continue
+        item = dict(block)
+        item.setdefault("block_id", f"b{index}")
+        item.setdefault("source", payload.get("source") or "native")
+        blocks.append(item)
+    return {
+        "source": payload.get("source") or "native",
+        "flags": payload.get("flags") or {},
+        "blocks": blocks,
+    }
+
+
+def _block_text(block: dict) -> str:
+    """The exact text of a stored block, or an empty string for a figure."""
+    if block.get("kind") == "table":
+        rows = block.get("rows") or []
+        return "\n".join("\t".join(str(cell) for cell in row) for row in rows if row)
+    return str(block.get("text") or block.get("caption") or "")
+
+
+@router.get("/documents/{document_id}/outline")
+async def document_outline(document_id: str, request: Request):
+    """Sections, pages and block counts: the map before reading any block."""
+    ctx: AppContext = request.app.state.ctx
+    if not valid_id(document_id):
+        return _err(400, "invalid document id", "invalid_id")
+    summary = store.get_summary(ctx.db, document_id)
+    if not summary or str(summary.get("kind") or "") != "document":
+        return _err(404, "document not found", "not_found")
+    with ctx.db.read() as c:
+        rows = c.execute(
+            """SELECT page_no, tokens, length(text) AS chars, layout
+               FROM document_pages WHERE document_id=? ORDER BY page_no""",
+            (document_id,),
+        ).fetchall()
+        sections = c.execute(
+            """SELECT level, ordinal, page_from, page_to, summary
+               FROM document_sections WHERE document_id=? ORDER BY ordinal""",
+            (document_id,),
+        ).fetchall()
+    pages = []
+    blocks_total = 0
+    for row in rows:
+        layout = _stored_layout(str(row["layout"] or "{}"))
+        count = len(layout["blocks"])
+        blocks_total += count
+        pages.append(
+            {
+                "page_no": int(row["page_no"]),
+                "chars": int(row["chars"] or 0),
+                "tokens": int(row["tokens"] or 0),
+                "blocks": count,
+                "source": layout["source"],
+            }
+        )
+    return {
+        "document_id": document_id,
+        "title": summary.get("title"),
+        "pages_total": len(pages),
+        "blocks_total": blocks_total,
+        "sections": [
+            {
+                "level": int(section["level"]),
+                "ordinal": int(section["ordinal"]),
+                "page_from": int(section["page_from"]),
+                "page_to": int(section["page_to"]),
+                "summary": str(section["summary"]),
+            }
+            for section in sections
+        ],
+        "pages": pages,
+    }
+
+
+@router.get("/documents/{document_id}/pages/{page_no}")
+async def document_page(
+    document_id: str, page_no: int, request: Request, blocks: str = "text"
+):
+    """One page with its ordered blocks, each addressable by ``block_id``."""
+    ctx: AppContext = request.app.state.ctx
+    if not valid_id(document_id):
+        return _err(400, "invalid document id", "invalid_id")
+    summary = store.get_summary(ctx.db, document_id)
+    if not summary or str(summary.get("kind") or "") != "document":
+        return _err(404, "document not found", "not_found")
+    with ctx.db.read() as c:
+        row = c.execute(
+            "SELECT page_no, text, tokens, layout FROM document_pages "
+            "WHERE document_id=? AND page_no=?",
+            (document_id, int(page_no)),
+        ).fetchone()
+    if not row:
+        return _err(404, "page not found", "not_found")
+    layout = _stored_layout(str(row["layout"] or "{}"))
+    selected = layout["blocks"]
+    if (blocks or "text").lower() != "all":
+        selected = [block for block in selected if block.get("kind") != "figure"]
+    return {
+        "document_id": document_id,
+        "title": summary.get("title"),
+        "page_no": int(row["page_no"]),
+        "text": str(row["text"]),
+        "tokens": int(row["tokens"] or 0),
+        "source": layout["source"],
+        "flags": layout["flags"],
+        "blocks": selected,
+    }
+
+
+@router.get("/documents/{document_id}/pages/{page_no}/blocks/{block_id}")
+async def document_block(
+    document_id: str, page_no: int, block_id: str, request: Request
+):
+    """The exact text of one text run (or one figure description).
+
+    This is deliberately not a summary: the whole point is that a model can ask
+    for a specific box and get the characters inside it.
+    """
+    ctx: AppContext = request.app.state.ctx
+    if not valid_id(document_id):
+        return _err(400, "invalid document id", "invalid_id")
+    summary = store.get_summary(ctx.db, document_id)
+    if not summary or str(summary.get("kind") or "") != "document":
+        return _err(404, "document not found", "not_found")
+    with ctx.db.read() as c:
+        row = c.execute(
+            "SELECT page_no, layout FROM document_pages WHERE document_id=? AND page_no=?",
+            (document_id, int(page_no)),
+        ).fetchone()
+    if not row:
+        return _err(404, "page not found", "not_found")
+    layout = _stored_layout(str(row["layout"] or "{}"))
+    block = next(
+        (item for item in layout["blocks"] if item.get("block_id") == block_id), None
+    )
+    if block is None:
+        return _err(404, "block not found", "not_found")
+    return {
+        "document_id": document_id,
+        "page_no": int(row["page_no"]),
+        "block": block,
+        "text": _block_text(block),
     }
 
 

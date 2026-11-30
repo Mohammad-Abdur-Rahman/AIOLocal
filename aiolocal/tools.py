@@ -16,10 +16,15 @@ Three states, because "off" is not one thing:
     adapt instead of losing the tool mid-session.
 
 ``hard_off``
-    A deny rule is meant to remove the tool from the catalog. Until the
-    conversation-to-session permission bridge is wired, the plugin treats it
-    like ``soft_off``: the tool stays visible and a call is refused. Only
-    ``soft_off`` is promised by the checklist today.
+    The group's tools leave the catalog: :func:`rules` turns each pattern into a
+    deny rule, and OpenCode's catalog filter reads a deny with resource ``*`` as
+    "do not offer this tool", so the model never sees it. The bridge that pushes
+    those rules onto the running session lives in :class:`aiolocal.code.CodeWorkspace`.
+
+Only ``soft_off`` keeps a tool visible. ``hard_off`` is for a capability the
+model should not even know it has; a call that still arrives (for example one
+in flight when the user switched) is refused by the plugin exactly like
+``soft_off``.
 
 The state is per conversation, because a checklist is a decision about one
 piece of work, not a global preference. Missing rows mean the group default.
@@ -214,6 +219,28 @@ def set_state(db: Database, conversation_id: str, group: str, state: str) -> Non
                    state=excluded.state, updated_at=excluded.updated_at""",
             (conversation_id, group, value, now_ms()),
         )
+
+
+def rules(db: Database, conversation_id: str) -> list[dict]:
+    """OpenCode permission rules for the groups a conversation hard-off'd.
+
+    A ``hard_off`` group becomes one ``deny`` rule per pattern with resource
+    ``*``. That is exactly what OpenCode's catalog filter reads as "do not show
+    this tool", so the group disappears from the model's tool list. ``soft_off``
+    produces no rule on purpose: the tool must stay visible so the plugin can
+    answer a call with a readable sentence.
+
+    Patterns may contain ``*`` (``rea_*``), which OpenCode's wildcard matcher
+    understands, so one rule covers a whole family without enumerating tools.
+    """
+    stored = rows(db, conversation_id)
+    out: list[dict] = []
+    for group in GROUPS:
+        if stored.get(group.name, group.default) != HARD_OFF:
+            continue
+        for pattern in group.patterns:
+            out.append({"action": pattern, "resource": "*", "effect": "deny"})
+    return out
 
 
 def snapshot(db: Database, conversation_id: str) -> dict:

@@ -18,6 +18,7 @@ import httpx
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 
+from . import tools
 from .context import AppContext
 from .errors import safe_failure
 from .llm import UpstreamError
@@ -1030,6 +1031,115 @@ async def _replay_stream(data: dict, request_id: str, model: str) -> AsyncIterat
     yield "data: [DONE]\n\n"
 
 
+def _wants_code_turn(ctx: AppContext, headers: dict, classification: str) -> bool:
+    """Whether this turn should run through the embedded OpenCode session.
+
+    Off unless the client opts in (``X-AIO-Code: 1`` or ``X-AIO-Mode: code``)
+    and OpenCode is actually running. A tool-loop or document turn always stays
+    on its own path: an external client that manages its own tools must keep
+    talking to the upstream model.
+    """
+    if classification != "chat":
+        return False
+    workspace = getattr(ctx, "code_ws", None)
+    if workspace is None or not workspace.running():
+        return False
+    if str(headers.get("x-aio-code") or "") == "1":
+        return True
+    return str(headers.get("x-aio-mode") or "").lower() == "code"
+
+
+def _delegate_prompt(prompt_messages: list[dict]) -> str:
+    """Flatten the assembled prompt into the one block OpenCode expects.
+
+    Only the system context and the newest user turn are sent. The OpenCode
+    session is per-conversation (``metadata.aio_conversation``) and keeps the
+    history itself, so re-sending AIO's turns would duplicate every earlier
+    exchange in the model's context.
+    """
+    system_parts: list[str] = []
+    user_text = ""
+    for message in prompt_messages:
+        if not isinstance(message, dict):
+            continue
+        role = str(message.get("role") or "")
+        content = message.get("content")
+        if role == "system":
+            if isinstance(content, str) and content.strip():
+                system_parts.append(content.strip())
+        elif role == "user":
+            if isinstance(content, str) and content.strip():
+                user_text = content.strip()
+            elif isinstance(content, list):
+                texts = [
+                    str(part.get("text") or "")
+                    for part in content
+                    if isinstance(part, dict) and part.get("type") == "text"
+                ]
+                joined = "\n".join(text for text in texts if text.strip()).strip()
+                if joined:
+                    user_text = joined
+    if system_parts:
+        return "\n\n".join(system_parts) + "\n\n" + user_text
+    return user_text
+
+
+def _code_turn(
+    ctx: AppContext, conversation_id: str, request_id: str, payload: dict
+) -> tuple[dict | None, list[dict]]:
+    """Run one turn through OpenCode's agent loop as an OpenAI-shaped reply.
+
+    AIO has already archived the user turn and assembled the prompt. OpenCode
+    owns tool execution, so the assembled context and the newest user message go
+    to the per-conversation session with the checklist's hard-off rules; the
+    finished text comes back and the caller archives and files it exactly like an
+    upstream answer. Any failure returns ``(None, [])`` so the caller can fall
+    back to the direct model path instead of failing the chat.
+    """
+    workspace = getattr(ctx, "code_ws", None)
+    if workspace is None or not workspace.running():
+        return None, []
+    prompt = _delegate_prompt(payload.get("messages") or [])
+    if not prompt:
+        return None, []
+    try:
+        rules = tools.rules(ctx.db, conversation_id)
+    except Exception:
+        rules = []
+    try:
+        result = workspace.prompt_conversation(conversation_id, prompt, rules)
+    except Exception:
+        return None, []
+    text = str((result or {}).get("text") or "").strip()
+    if not text:
+        return None, []
+    model = str(payload.get("model") or "")
+    code_tools = list((result or {}).get("tools") or [])
+    data = {
+        "id": f"chatcmpl-{request_id}",
+        "object": "chat.completion",
+        "created": int(time.time()),
+        "model": model,
+        "choices": [
+            {
+                "index": 0,
+                "message": {
+                    "role": "assistant",
+                    "content": text,
+                    # A non-standard marker: these tools already ran inside
+                    # OpenCode, so they are never replayed as OpenAI tool_calls.
+                    "aio_code": {
+                        "session": str((result or {}).get("session") or ""),
+                        "tools": code_tools,
+                    },
+                },
+                "finish_reason": "stop",
+            }
+        ],
+    }
+    return data, code_tools
+
+
 @router.post("/v1/chat/completions")
 async def chat_completions(request: Request):
     ctx: AppContext = request.app.state.ctx
@@ -1064,7 +1174,16 @@ async def chat_completions(request: Request):
     if fold:
         total_pages = _bulk_pages(ctx, store.conversation_documents(ctx.db, conversation_id))
 
-    if stream and not fold:
+    data: dict | None = None
+    if _wants_code_turn(ctx, headers, classification):
+        # Unified chat: the embedded OpenCode session runs the tools, then its
+        # answer is archived and filed exactly like a direct model answer.
+        data, code_tools = _code_turn(ctx, conversation_id, request_id, payload)
+        if data is not None:
+            plan["code_delegated"] = True
+            plan["code_tools"] = code_tools
+
+    if data is None and stream and not fold:
         try:
             upstream_resp = await ctx.upstream.start_stream(payload)
         except UpstreamError as exc:
@@ -1092,17 +1211,18 @@ async def chat_completions(request: Request):
             },
         )
 
-    try:
-        data = await ctx.upstream.complete(payload)
-    except UpstreamError as exc:
-        return _error(502, _upstream_message(exc, str(payload.get("model") or "")), "upstream_error", "upstream_error")
-    except httpx.HTTPError as exc:
-        return _error(
-            503,
-            _unreachable(ctx, exc),
-            "upstream_unavailable",
-            "upstream_error",
-        )
+    if data is None:
+        try:
+            data = await ctx.upstream.complete(payload)
+        except UpstreamError as exc:
+            return _error(502, _upstream_message(exc, str(payload.get("model") or "")), "upstream_error", "upstream_error")
+        except httpx.HTTPError as exc:
+            return _error(
+                503,
+                _unreachable(ctx, exc),
+                "upstream_unavailable",
+                "upstream_error",
+            )
 
     content = ""
     tool_calls: list[dict] = []

@@ -6,6 +6,41 @@ All notable changes to AIO Local are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.4.3] - 2026-11-30
+
+Hard-off enforcement, the unified chat turn, per-block document inspection, and
+an opt-in VGSP parser. The database schema moves to v8 and adds a `layout`
+column to `document_pages`.
+
+### Added
+
+- **Hard-off removes a tool from the catalog.** The checklist keeps three states
+  per group: `on`, `soft_off` (a readable refusal, tool still visible) and
+  `hard_off` (a deny rule pushed to the OpenCode session, so the tool disappears
+  from the model's list). Plain-click toggles on/soft-off; shift-click toggles
+  on/hard-off. `tools.rules()` builds the deny rules; `CodeWorkspace.apply_permissions()`
+  PATCHes them onto the session.
+- **Unified chat turn.** A chat message with the new `Tools` toggle sends
+  `X-AIO-Code: 1`; the gateway then hands the assembled turn and the checklist
+  rules to a per-conversation OpenCode session and archives OpenCode's answer in
+  AIO memory like any other reply. OpenCode not running falls back to the direct
+  model path.
+- **Per-block document inspection.** `document_pages` now stores the extractor's
+  block payload. `GET /documents/{id}/outline`, `/pages/{n}` and
+  `/pages/{n}/blocks/{block_id}` return sections, ordered blocks and the exact
+  text run inside one bbox (or one figure description).
+- **VGSP parser (opt-in).** `Document vision mode = vgsp` subtracts the regions
+  already covered by text/table blocks, crops only the surviving figures and asks
+  the vision model to describe each crop as JSON. Descriptions become `figure`
+  blocks at the crop bbox with `source: vgsp` provenance.
+
+### Changed
+
+- The AIO OpenCode plugin also registers an `aio.local` web-search provider, so
+  both AIO and OpenCode use the same free/private backend and one switch.
+- `websearch` can be turned off without telling OpenCode: the plugin refuses the
+  call with a plain sentence instead of removing the tool.
+
 ## [0.4.2] - 2026-11-30
 
 Unified tool checklist, REA over MCP, a real MinerU adapter, and a block-level

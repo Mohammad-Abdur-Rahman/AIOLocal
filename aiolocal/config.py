@@ -176,7 +176,7 @@ class Settings:
         self.opencode_port = max(1024, min(int(self.opencode_port), 65535))
         if self.web_search_backend not in ("duckduckgo", "searxng", "brave"):
             self.web_search_backend = "duckduckgo"
-        if self.document_vision_mode not in ("auto", "all", "off"):
+        if self.document_vision_mode not in ("auto", "all", "off", "vgsp"):
             self.document_vision_mode = "auto"
 
     def to_dict(self) -> dict:

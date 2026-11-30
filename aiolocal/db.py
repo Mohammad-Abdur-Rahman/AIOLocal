@@ -14,7 +14,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Iterator
 
-SCHEMA_VERSION = 7
+SCHEMA_VERSION = 8
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS conversations (
@@ -154,6 +154,10 @@ CREATE TABLE IF NOT EXISTS document_pages (
   page_no     INTEGER NOT NULL,
   text        TEXT NOT NULL,
   tokens      INTEGER NOT NULL DEFAULT 0,
+  -- Per-block payload from the extractor: kinds, bboxes, provenance. The page
+  -- text is what the tree indexes; this is what lets the model address one
+  -- exact text run instead of re-summarising the page.
+  layout      TEXT NOT NULL DEFAULT '{}',
   created_at  INTEGER NOT NULL,
   PRIMARY KEY (document_id, page_no)
 );
@@ -383,6 +387,19 @@ class Database:
                 )
             if version < SCHEMA_VERSION:
                 conn.executescript(_SCHEMA)
+                if version < 8:
+                    # v8 adds the per-block payload. ``_SCHEMA`` uses CREATE
+                    # TABLE IF NOT EXISTS, so an existing table keeps its old
+                    # columns; add the new one explicitly.
+                    columns = {
+                        str(row[1])
+                        for row in conn.execute("PRAGMA table_info(document_pages)")
+                    }
+                    if "layout" not in columns:
+                        conn.execute(
+                            "ALTER TABLE document_pages "
+                            "ADD COLUMN layout TEXT NOT NULL DEFAULT '{}'"
+                        )
                 conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
                 conn.commit()
         finally:

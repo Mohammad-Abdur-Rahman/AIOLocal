@@ -1,4 +1,4 @@
-"""AIO Local — a local, memory-first AI workspace."""
+"""AIO Local â€” a local, memory-first AI workspace."""
 
-__version__ = "0.4.2"
+__version__ = "0.4.3"
 APP_NAME = "AIO Local"

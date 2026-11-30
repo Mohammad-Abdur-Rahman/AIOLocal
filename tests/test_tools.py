@@ -72,6 +72,25 @@ def test_refusal_names_the_group(tmp_path: Path):
     assert "This tool is turned off" in tools.refusal("unknown_tool")
 
 
+def test_only_hard_off_becomes_a_catalog_deny_rule(tmp_path: Path):
+    db = make_db(tmp_path)
+    # An on or soft-off checklist produces no permission rule: the tool must
+    # stay visible so the plugin can answer a call with a sentence.
+    assert tools.rules(db, "conv-1") == []
+    tools.set_state(db, "conv-1", "search", tools.SOFT_OFF)
+    assert tools.rules(db, "conv-1") == []
+
+    tools.set_state(db, "conv-1", "search", tools.HARD_OFF)
+    rules = tools.rules(db, "conv-1")
+    assert {"action": "websearch", "resource": "*", "effect": "deny"} in rules
+    # Every pattern of the group is covered, including globs.
+    assert {"action": "*_search", "resource": "*", "effect": "deny"} in rules
+
+    # Clearing back to on removes every rule.
+    tools.set_state(db, "conv-1", "search", tools.ON)
+    assert tools.rules(db, "conv-1") == []
+
+
 def test_tools_api_round_trip(client, env):
     headers = {"X-AIO-Token": env["token"]}
     base = "/api/v1/tools/state"

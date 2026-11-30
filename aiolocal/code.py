@@ -312,11 +312,18 @@ class CodeWorkspace:
             pass
         return password
 
-    def _api(self, method: str, path: str, port: int, payload: dict | None = None) -> object:
+    def _api(
+        self,
+        method: str,
+        path: str,
+        port: int,
+        payload: dict | None = None,
+        timeout: float = 10.0,
+    ) -> object:
         """Call OpenCode's local HTTP API with the stable server password."""
         if not self._password or not port:
             return None
-        connection = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+        connection = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
         try:
             auth = base64.b64encode(f"opencode:{self._password}".encode("utf-8")).decode("ascii")
             headers = {"Authorization": f"Basic {auth}"}
@@ -387,6 +394,172 @@ class CodeWorkspace:
                 return ""
 
     # ------------------------------------------------------------------ lifecycle
+    def session_id(self) -> str:
+        """The OpenCode session the embedded UI opened (empty before start)."""
+        return self._session_id
+
+    def apply_permissions(self, rules: list[dict], session_id: str = "") -> bool:
+        """Push the checklist's hard-off deny rules onto an OpenCode session.
+
+        A rule ``{action, resource: "*", effect: "deny"}`` is what OpenCode's
+        catalog filter reads as "this tool is not offered"; a rule with any
+        other resource only blocks calls but leaves the tool visible. So a
+        hard-off group becomes one deny per pattern and the model stops seeing
+        it, while a soft-off group produces no rule and the plugin refuses a
+        call with a sentence instead.
+
+        Passing an empty list clears the session's rules, which is what happens
+        when the last hard-off group is switched back on. Returns ``True`` when
+        the session was updated. A stopped server or a session that does not
+        exist is not an error: the rules are re-applied the next time the
+        session starts.
+        """
+        target = (session_id or self._session_id or "").strip()
+        if not target or not self.running() or not self._port:
+            return False
+        path = f"/api/session/{quote(target, safe='')}"
+        try:
+            self._api("PATCH", path, self._port, {"permissions": list(rules or [])})
+            return True
+        except Exception as exc:
+            try:
+                self._record_log(
+                    f"could not apply tool permissions to {target}: {exc}\n".encode("utf-8")
+                )
+            except Exception:
+                pass
+            return False
+
+    # ------------------------------------------------------------------ delegation
+    def _sessions(self) -> list[dict]:
+        query = urlencode({"directory": str(self.workspace()), "limit": 200})
+        payload = self._api("GET", f"/api/session?{query}", self._port)
+        rows = payload.get("data", []) if isinstance(payload, dict) else payload
+        return [row for row in rows or [] if isinstance(row, dict) and row.get("id")]
+
+    def _delegated_session(self, conversation_id: str, rules: list[dict]) -> str:
+        """Find or create the OpenCode session that belongs to one AIO chat.
+
+        The session carries ``metadata.aio_conversation``, which is what the
+        plugin reads to resolve the checklist, and the hard-off rules are
+        applied both at creation and on every reuse.
+        """
+        for session in self._sessions():
+            metadata = session.get("metadata") or {}
+            if metadata.get("aio_conversation") == conversation_id:
+                session_id = str(session["id"])
+                try:
+                    self._api(
+                        "PATCH",
+                        f"/api/session/{quote(session_id, safe='')}",
+                        self._port,
+                        {"permissions": list(rules or [])},
+                    )
+                except Exception:
+                    pass
+                return session_id
+        created = self._api(
+            "POST",
+            "/api/session",
+            self._port,
+            {
+                "title": "AIO chat",
+                "location": {"directory": str(self.workspace())},
+                "metadata": {"aio_conversation": conversation_id},
+                "permissions": list(rules or []),
+            },
+        )
+        data = created.get("data", {}) if isinstance(created, dict) else {}
+        session_id = str(data.get("id") or "")
+        if not session_id:
+            raise ValueError("OpenCode did not return a session id")
+        return session_id
+
+    def _context_messages(self, session_id: str) -> list[dict]:
+        payload = self._api(
+            "GET", f"/api/session/{quote(session_id, safe='')}/context", self._port
+        )
+        rows = payload.get("data", []) if isinstance(payload, dict) else payload
+        return [row for row in rows or [] if isinstance(row, dict)]
+
+    @staticmethod
+    def _assistant_reply(messages: list[dict]) -> tuple[str, list[dict]]:
+        chunks: list[str] = []
+        tools: list[dict] = []
+        for message in messages:
+            if message.get("type") != "assistant":
+                continue
+            for part in message.get("content") or []:
+                if not isinstance(part, dict):
+                    continue
+                if part.get("type") == "text" and part.get("text"):
+                    chunks.append(str(part["text"]))
+                elif part.get("type") == "tool":
+                    state = part.get("state") or {}
+                    tools.append(
+                        {
+                            "name": str(part.get("name") or ""),
+                            "status": str(state.get("status") or ""),
+                        }
+                    )
+        return "\n".join(chunk for chunk in chunks if chunk.strip()).strip(), tools
+
+    def prompt_conversation(
+        self,
+        conversation_id: str,
+        text: str,
+        rules: list[dict] | None = None,
+        timeout: float = 240.0,
+    ) -> dict:
+        """Run one turn through OpenCode's agent loop and return its answer.
+
+        This is the unified turn: AIO owns memory and the checklist, OpenCode
+        owns the tools. The caller sends the assembled prompt, OpenCode executes
+        every tool call (file edits, REA over MCP, web search through the AIO
+        plugin), and the finished text comes back to be archived in AIO's
+        conversation history.
+
+        Non-streaming by design: OpenCode's HTTP API reports the finished
+        transcript, and replaying that as SSE is cheap. A per-conversation
+        session keeps tool permissions and OpenCode's own context aligned with
+        the AIO chat rather than with the Code view.
+        """
+        if not self.running() or not self._port:
+            raise ValueError("OpenCode is not running")
+        session_id = self._delegated_session(conversation_id, rules or [])
+        before = {str(message.get("id")) for message in self._context_messages(session_id)}
+        self._api(
+            "POST",
+            f"/api/session/{quote(session_id, safe='')}/prompt",
+            self._port,
+            {"text": text, "metadata": {"aio_conversation": conversation_id}},
+        )
+        deadline = time.time() + max(10.0, float(timeout))
+        while time.time() < deadline:
+            try:
+                self._api(
+                    "POST",
+                    f"/api/experimental/session/{quote(session_id, safe='')}/wait",
+                    self._port,
+                    timeout=max(5.0, deadline - time.time() + 5.0),
+                )
+                break
+            except Exception:
+                time.sleep(0.25)
+        reply = ""
+        tools: list[dict] = []
+        while time.time() < deadline:
+            new_messages = [
+                message
+                for message in self._context_messages(session_id)
+                if str(message.get("id")) not in before
+            ]
+            reply, tools = self._assistant_reply(new_messages)
+            if any(message.get("type") == "assistant" for message in new_messages):
+                break
+            time.sleep(0.4)
+        return {"session": session_id, "text": reply, "tools": tools}
+
     def running(self) -> bool:
         return self._process is not None and self._process.poll() is None
 
@@ -835,6 +1008,10 @@ export default {
       }
     }
 
+    // A soft-off tool stays in the catalog and is refused with one sentence, so
+    // the model can adapt. A hard-off tool has already been removed from the
+    // catalog by the permission bridge; if a call still arrives (one in flight
+    // when the user switched) it is refused the same readable way.
     ctx.tool.hook("execute.before", async (call) => {
       const info = await getToolInfo(call.sessionID, call.tool);
       if (info.state === "soft_off" || info.state === "hard_off") {
@@ -844,6 +1021,51 @@ export default {
         );
       }
     });
+
+    // One search engine for both surfaces: OpenCode's websearch tool runs on
+    // AIO's free/private/safe backend instead of a second provider with its own
+    // keys and privacy rules. The result shape is OpenCode's, not AIO's.
+    try {
+      await ctx.websearch.transform((editor) => {
+        editor.add({
+          id: "aio.local",
+          name: "AIO Local",
+          execute: async (input, context) => {
+            const resp = await fetch(`${baseUrl}/api/v1/web/search`, {
+              method: "POST",
+              headers: { "Content-Type": "application/json", "X-AIO-Token": apiKey },
+              body: JSON.stringify({ query: String(input?.query || "") }),
+              signal: context?.signal,
+            });
+            if (!resp.ok) {
+              let detail = `HTTP ${resp.status}`;
+              try {
+                const problem = await resp.json();
+                detail = problem?.error?.message || problem?.detail || detail;
+              } catch (e) {
+                // Keep the status line when the body is not JSON.
+              }
+              throw new Error(
+                `AIO web search is not available (${detail}). Enable it in AIO Local's Settings, or turn the Search group off.`,
+              );
+            }
+            const body = await resp.json();
+            const rows = Array.isArray(body?.data) ? body.data : [];
+            return rows
+              .filter((row) => row && row.url)
+              .map((row) => ({
+                url: String(row.url),
+                title: row.title ? String(row.title) : undefined,
+                content: row.snippet ? String(row.snippet) : undefined,
+                time: {},
+              }));
+          },
+        });
+        editor.default.set("aio.local");
+      });
+    } catch (e) {
+      // A search provider that cannot register must not take the checklist down.
+    }
   }
 };
 """.strip()

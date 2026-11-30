@@ -343,8 +343,10 @@ CREATE TRIGGER IF NOT EXISTS trg_sum_au AFTER UPDATE OF title, body ON summaries
 END;
 
 -- Per-conversation tool permission checklist. A group is on, soft-off (the tool
--- stays in the catalog but refuses with a readable message) or hard-off (deny
--- rule, so the tool leaves the catalog). Absent rows mean "on".
+-- stays in the catalog but refuses with a readable message) or hard-off (meant to
+-- remove the tool from the catalog; the plugin currently refuses it like
+-- soft-off until the permission bridge exists). Absent rows mean the group
+-- default, which is "on" except web search.
 CREATE TABLE IF NOT EXISTS conversation_tools (
   conversation_id TEXT NOT NULL,
   group_name      TEXT NOT NULL,

@@ -369,7 +369,6 @@ def mcp_server_spec(settings, tools_dir, families: list[str] | None = None) -> d
         "type": "local",
         "command": command,
         "environment": rea_environment(settings, families),
-        "enabled": True,
     }
 
 

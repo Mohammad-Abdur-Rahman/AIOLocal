@@ -222,6 +222,7 @@ def delete_conversation(
             tree.delete_tree_rows(c, str(row["id"]))
         tree.clear_tombstone(c, kind="chat", ref_id=conversation_id)
         c.execute("DELETE FROM retrieval_log WHERE conversation_id=?", (conversation_id,))
+        c.execute("DELETE FROM conversation_tools WHERE conversation_id=?", (conversation_id,))
         c.execute("DELETE FROM conversations WHERE id=?", (conversation_id,))
         c.execute(
             """DELETE FROM topics WHERE NOT EXISTS (

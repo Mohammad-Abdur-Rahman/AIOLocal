@@ -432,3 +432,14 @@ pre.json { background: #080d12; border: 1px solid var(--line); border-radius: 10
 .tree-chunk { display: flex; gap: 8px; font-size: 12px; color: var(--muted); }
 .tree-chunk span:last-child { white-space: pre-wrap; }
 .draft-body { max-height: 62vh; overflow: auto; font-size: 13px; margin-top: 10px; }
+
+/* Session tools checklist */
+.tools-list { display: flex; flex-direction: column; gap: 6px; }
+.tool-row {
+  display: flex; flex-direction: row; align-items: flex-start; gap: 10px;
+  margin: 0; padding: 9px 11px; border: 1px solid var(--line-soft);
+  border-radius: 10px; background: #0c131b; color: var(--text);
+}
+.tool-row input { flex: 0 0 auto; margin-top: 2px; }
+.tool-copy { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.tool-copy strong { font-size: 13px; font-weight: 600; }

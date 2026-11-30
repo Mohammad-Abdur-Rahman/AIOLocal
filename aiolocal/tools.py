@@ -16,16 +16,19 @@ Three states, because "off" is not one thing:
     adapt instead of losing the tool mid-session.
 
 ``hard_off``
-    A deny rule removes the tool from the catalog. Only this state shrinks the
-    catalog, and only a user asking for it should reach it.
+    A deny rule is meant to remove the tool from the catalog. Until the
+    conversation-to-session permission bridge is wired, the plugin treats it
+    like ``soft_off``: the tool stays visible and a call is refused. Only
+    ``soft_off`` is promised by the checklist today.
 
 The state is per conversation, because a checklist is a decision about one
-piece of work, not a global preference. Missing rows mean ``on``.
+piece of work, not a global preference. Missing rows mean the group default.
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+import fnmatch
+from dataclasses import dataclass
 
 from .db import Database, now_ms
 
@@ -42,23 +45,36 @@ class Group:
     name: str
     label: str
     description: str
-    # Exact tool names (OpenCode wire names) or prefixes ending in ``*``.
+    # OpenCode wire names or glob patterns (``*`` matches any run of characters).
     patterns: tuple[str, ...] = ()
     # Default state for a conversation with no stored decision.
     default: str = ON
-    tools: tuple[str, ...] = field(default_factory=tuple)
 
-    def matches(self, tool: str) -> bool:
+    def match_score(self, tool: str) -> int:
+        """How specifically this group claims ``tool``; ``-1`` means no match.
+
+        A bare glob such as ``*_read`` is broad, while ``document_*`` names a
+        prefix. Scoring by the literal prefix (and giving exact names a large
+        bonus) makes the more specific group win, so ``document_read`` belongs
+        to Documents rather than Coding.
+        """
         name = (tool or "").strip()
         if not name:
-            return False
+            return -1
+        best = -1
         for pattern in self.patterns:
-            if pattern.endswith("*"):
-                if name.startswith(pattern[:-1]):
-                    return True
-            elif name == pattern:
-                return True
-        return False
+            if not fnmatch.fnmatchcase(name, pattern):
+                continue
+            if pattern == name:
+                score = 10_000
+            else:
+                score = len(pattern.split("*", 1)[0])
+            if score > best:
+                best = score
+        return best
+
+    def matches(self, tool: str) -> bool:
+        return self.match_score(tool) >= 0
 
 
 # OpenCode's own agent decides whether a file write needs confirmation, so the
@@ -71,30 +87,32 @@ GROUPS: tuple[Group, ...] = (
         description="Read, search, edit and run commands in the workspace.",
         patterns=(
             "read",
-            "read_file",
             "grep",
             "glob",
-            "list",
             "edit",
-            "write",
             "patch",
-            "bash",
-            "apply_patch",
-            "multiedit",
-            "task",
+            "write",
+            "shell",
+            "subagent",
+            "skill",
+            "question",
             "todowrite",
-            "todoread",
             "webfetch",
-            "*_read",
+            "machine",
+            "interrupt",
+            "automation",
+            "artifact_*",
+            "list_mcp_resources",
+            "read_mcp_resource",
+            "list_mcp_events",
+            "opencode_*",
         ),
-        tools=("read_file", "grep", "glob", "list", "edit", "write", "bash", "webfetch"),
     ),
     Group(
         name="rea",
         label="Reverse engineering",
         description="REA's disassembly, decompilation and binary analysis tools.",
         patterns=("rea_*",),
-        tools=("rea_disassemble", "rea_decompile", "rea_analyze"),
     ),
     Group(
         name="search",
@@ -102,28 +120,24 @@ GROUPS: tuple[Group, ...] = (
         description="Look up current information on the web.",
         patterns=("websearch", "*_search", "search_*"),
         default=SOFT_OFF,
-        tools=("websearch",),
     ),
     Group(
         name="memory",
         label="Memory",
         description="Recall earlier conversations and document history.",
         patterns=("memory_*", "recall", "remember"),
-        tools=("memory_recall", "memory_remember"),
     ),
     Group(
         name="documents",
         label="Documents",
         description="Read the analysed pages of attached documents.",
         patterns=("document_*",),
-        tools=("document_read",),
     ),
     Group(
         name="images",
         label="Image generation",
         description="Create or edit images.",
-        patterns=("image_*",),
-        tools=("image_generate",),
+        patterns=("generate_image", "generate_video", "image_*"),
     ),
 )
 
@@ -146,12 +160,17 @@ def group_for(tool: str) -> str:
     """Return the group a tool name belongs to, or ``""`` when unknown.
 
     Unknown tools are left alone: a plugin or MCP server that AIO has never
-    heard of must not be switched off by a pattern that happens to match.
+    heard of must not be switched off by a pattern that happens to match. When
+    several groups match, the most specific pattern wins.
     """
+    best_name = ""
+    best_score = -1
     for group in GROUPS:
-        if group.matches(tool):
-            return group.name
-    return ""
+        score = group.match_score(tool)
+        if score > best_score:
+            best_score = score
+            best_name = group.name
+    return best_name
 
 
 def rows(db: Database, conversation_id: str) -> dict[str, str]:
@@ -198,9 +217,9 @@ def set_state(db: Database, conversation_id: str, group: str, state: str) -> Non
 
 
 def snapshot(db: Database, conversation_id: str) -> dict:
-    """Everything a client needs to draw the checklist, plus a tool map."""
+    """Everything a client needs to draw the checklist."""
     stored = rows(db, conversation_id)
-    data = {
+    return {
         "conversation": conversation_id,
         "groups": [
             {
@@ -209,17 +228,11 @@ def snapshot(db: Database, conversation_id: str) -> dict:
                 "description": group.description,
                 "state": stored.get(group.name, group.default),
                 "default": group.default,
-                "tools": list(group.tools),
+                "patterns": list(group.patterns),
             }
             for group in GROUPS
         ],
-        "tools": {},
     }
-    for group in GROUPS:
-        state = stored.get(group.name, group.default)
-        for tool in group.tools:
-            data["tools"][tool] = state
-    return data
 
 
 def tool_states(db: Database, conversation_id: str, tools: list[str]) -> dict[str, str]:

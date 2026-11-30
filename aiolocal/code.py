@@ -523,6 +523,7 @@ class CodeWorkspace:
                 "embed_url": self.embed_url(),
                 "isolated": True,
                 "data_dir": str(self.runtime_dir()),
+                "session": self._session_id,
             }
 
     def stop(self) -> dict:
@@ -601,6 +602,7 @@ class CodeWorkspace:
             "running": self.running(),
             "pid": self._process.pid if self.running() else None,
             "port": self._port or int(settings.opencode_port),
+            "session": self._session_id,
             "url": f"http://127.0.0.1:{self._port or int(settings.opencode_port)}",
             "embed_url": self.embed_url(),
             "auth_ready": bool(self._password),
@@ -668,7 +670,12 @@ class CodeWorkspace:
             config["mcp"] = mcp
         plugin_path = self._write_plugin(token)
         if plugin_path:
-            config["plugins"] = [{"package": plugin_path, "options": {"apiKey": token}}]
+            config["plugins"] = [
+                {
+                    "package": plugin_path,
+                    "options": {"apiKey": token, "baseUrl": self.base_url},
+                }
+            ]
         path = self.paths.config_dir / "opencode.json"
         tmp = path.with_suffix(".tmp")
         tmp.write_text(json.dumps(config, indent=2), encoding="utf-8")
@@ -781,22 +788,40 @@ export default {
   async setup(ctx) {
     const cache = new Map();
     const apiKey = ctx.options?.apiKey || "";
+    const baseUrl = String(ctx.options?.baseUrl || "http://127.0.0.1:7317").replace(/\\/+$/, "");
+
+    async function conversationFor(sessionID) {
+      if (!sessionID) return "";
+      const key = `conversation:${sessionID}`;
+      const now = Date.now();
+      const cached = cache.get(key);
+      if (cached && now - cached.timestamp < 30000) return cached.value;
+      let value = sessionID;
+      try {
+        const session = await ctx.session.get({ sessionID });
+        const metadata = session?.metadata || {};
+        const declared = metadata.aio_conversation || metadata.conversation;
+        if (typeof declared === "string" && declared.trim()) value = declared.trim();
+      } catch (e) {
+        // A missing session must not fail a tool call; use the id we were given.
+      }
+      cache.set(key, { timestamp: now, value });
+      return value;
+    }
 
     async function getToolInfo(sessionID, toolName) {
       if (!toolName) return { state: "on", refusal: "" };
-      const cacheKey = `${sessionID || ""}:${toolName}`;
+      const conversation = await conversationFor(sessionID);
+      const cacheKey = `${conversation}:${toolName}`;
       const now = Date.now();
       const cached = cache.get(cacheKey);
       if (cached && now - cached.timestamp < 3000) return cached.data;
 
       try {
-        const query = new URLSearchParams({
-          conversation: sessionID || "",
-          tool: toolName,
-          token: apiKey,
-        });
-        const url = `http://127.0.0.1:7317/api/v1/tools/state?${query.toString()}`;
-        const resp = await fetch(url);
+        const query = new URLSearchParams({ conversation, tool: toolName });
+        const url = `${baseUrl}/api/v1/tools/state?${query.toString()}`;
+        const resp = await fetch(url, { headers: { "X-AIO-Token": apiKey } });
+        if (!resp.ok) return { state: "on", refusal: "" };
         const body = await resp.json();
         const data = {
           state: body?.data?.state || "on",
@@ -805,6 +830,7 @@ export default {
         cache.set(cacheKey, { timestamp: now, data });
         return data;
       } catch (e) {
+        // Fail open: a checklist lookup problem must never block a tool.
         return { state: "on", refusal: "" };
       }
     }
@@ -812,9 +838,10 @@ export default {
     ctx.tool.hook("execute.before", async (call) => {
       const info = await getToolInfo(call.sessionID, call.tool);
       if (info.state === "soft_off" || info.state === "hard_off") {
-        const message = info.refusal ||
-          "This tool is turned off in AIO Local. Ask the user to enable it in the Tools panel, then try again.";
-        throw new ctx.tool.Error({ message });
+        throw new Error(
+          info.refusal ||
+            "This tool is turned off in AIO Local. Ask the user to enable it in the Tools panel, then try again.",
+        );
       }
     });
   }

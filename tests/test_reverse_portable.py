@@ -3,7 +3,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from aiolocal.config import Paths, Settings, SettingsStore
-from aiolocal.reverse import ReverseEngineering
+from aiolocal.reverse import MCPError, ReverseEngineering, mcp_server_spec, rea_environment
 
 
 def _stub(path: Path, text: str = "stub") -> Path:
@@ -55,3 +55,32 @@ def test_rea_prefers_app_node_over_path_node(tmp_path: Path, monkeypatch):
     )
     reverse = ReverseEngineering(store, paths)
     assert reverse._node_executable() == str(portable)
+
+
+def test_mcp_server_spec_uses_opencode_local_shape(tmp_path: Path):
+    settings = Settings(
+        rea_command="npx -y rea-agents@6.10.1 mcp",
+        ghidra_path=r"C:\Program Files\Ghidra",
+        rea_tool_families="native, enhanced",
+    )
+    spec = mcp_server_spec(settings, None)
+    assert spec is not None
+    assert spec["type"] == "local"
+    assert spec["command"] == ["npx", "-y", "rea-agents@6.10.1", "mcp"]
+    assert "enabled" not in spec
+    assert spec["environment"]["GHIDRA_INSTALL_DIR"] == r"C:\Program Files\Ghidra"
+    assert spec["environment"]["REA_MCP_TOOL_FAMILIES"] == "native,enhanced"
+
+
+def test_mcp_server_spec_is_omitted_when_rea_cannot_start(tmp_path: Path, monkeypatch):
+    settings = Settings(rea_command="")
+
+    def no_npx(tools_dir):
+        raise MCPError("npx missing")
+
+    monkeypatch.setattr("aiolocal.reverse.npx_prefix", no_npx)
+    assert mcp_server_spec(settings, None) is None
+
+
+def test_rea_environment_only_names_families_when_chosen():
+    assert rea_environment(Settings()) == {}

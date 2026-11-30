@@ -4,6 +4,7 @@ from pathlib import Path
 
 import numpy as np
 
+from aiolocal import tools
 from aiolocal.config import Paths, Settings
 from aiolocal.db import Database
 from aiolocal.memory import store
@@ -193,9 +194,11 @@ def test_delete_conversation_removes_messages_but_keeps_summaries(tmp_path: Path
     sid = store.insert_summary(db, title="A summary", body="durable fact", message_ids=[mid])
     store.put_embedding(db, "message", mid, "hash", np.ones(256, dtype=np.float32))
     store.put_embedding(db, "summary", sid, "hash", np.ones(256, dtype=np.float32))
+    tools.set_state(db, cid, "search", "on")
 
     assert store.delete_conversation(db, cid) is True
     assert store.conversation_messages(db, cid) == []
+    assert tools.rows(db, cid) == {}
     assert store.get_summary(db, sid) is not None
     assert store.summary_message_ids(db, sid) == []
     assert store.get_embeddings(db, "message", "hash") == []

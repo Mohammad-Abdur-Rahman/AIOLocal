@@ -29,11 +29,12 @@ def test_schema_has_tree_scope_and_task_tables(tmp_path: Path):
         "conversation_documents",
         "response_tasks",
         "response_task_chunks",
+        "conversation_tools",
     ):
         assert table in names
     with db.read() as c:
         version = int(c.execute("PRAGMA user_version").fetchone()[0])
-    assert version == SCHEMA_VERSION == 6
+    assert version == SCHEMA_VERSION == 7
 
 
 def test_old_database_is_upgraded_in_place(tmp_path: Path):

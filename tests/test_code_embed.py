@@ -76,6 +76,25 @@ def test_provider_config_points_at_the_app_gateway(tmp_path: Path):
     assert "http://127.0.0.1:8000" not in text
 
 
+def test_config_installs_the_checklist_plugin_with_loopback_options(tmp_path: Path):
+    paths = Paths.create(tmp_path / "data")
+    store = SettingsStore(paths)
+    store.save(Settings())
+    workspace = CodeWorkspace(paths, store, base_url="http://127.0.0.1:7317")
+    path = workspace.write_config()
+    config = json.loads(path.read_text(encoding="utf-8"))
+
+    plugin = config["plugins"][0]
+    assert plugin["options"]["baseUrl"] == "http://127.0.0.1:7317"
+    assert plugin["options"]["apiKey"]
+    assert plugin["package"] == str(paths.config_dir / "aio-plugin")
+
+    source = (paths.config_dir / "aio-plugin" / "server.js").read_text(encoding="utf-8")
+    assert "ctx.session.get({ sessionID })" in source
+    assert '"X-AIO-Token": apiKey' in source
+    assert "ctx.tool.Error" not in source
+
+
 def test_workspace_status_reports_isolation(tmp_path: Path):
     paths = Paths.create(tmp_path / "data")
     store = SettingsStore(paths)

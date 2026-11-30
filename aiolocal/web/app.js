@@ -29,6 +29,7 @@
     logTimer: null,
     codeEmbedUrl: "",
     codeEmbedBusy: false,
+    codeSession: "",
     promptedCustom: new Set(),
     customPromptOpen: false,
   };
@@ -2454,6 +2455,67 @@
     $("#code-log-path").textContent = status.log || "—";
     $("#code-start").disabled = !status.installed || status.running;
     $("#code-stop").disabled = !status.running;
+    state.codeSession = status.session || "";
+  }
+
+  function renderCodeTools(data) {
+    const groups = data.groups || [];
+    const on = groups.filter((group) => group.state === "on").length;
+    const badge = $("#code-tools-state");
+    badge.textContent = `${on} of ${groups.length} groups on`;
+    badge.className = on === groups.length ? "tag ok" : on === 0 ? "tag err" : "tag warn";
+    const list = $("#code-tools-list");
+    if (!groups.length) {
+      list.innerHTML = '<p class="muted small">No tool groups reported.</p>';
+      return;
+    }
+    list.innerHTML = groups.map((group) => `
+      <label class="tool-row">
+        <input type="checkbox" data-tool-group="${escapeHtml(group.name)}" ${group.state === "on" ? "checked" : ""}>
+        <span class="tool-copy">
+          <strong>${escapeHtml(group.label)}</strong>
+          <span class="muted small">${escapeHtml(group.description || "")}</span>
+        </span>
+      </label>`).join("");
+    list.querySelectorAll("input[data-tool-group]").forEach((box) => {
+      box.addEventListener("change", () => {
+        setCodeToolGroup(box.dataset.toolGroup, box.checked ? "on" : "soft_off");
+      });
+    });
+  }
+
+  async function refreshCodeTools(session) {
+    const list = $("#code-tools-list");
+    if (!session) {
+      $("#code-tools-state").textContent = "not connected";
+      $("#code-tools-state").className = "tag";
+      list.innerHTML = '<p class="muted small">Start OpenCode to load its tool checklist.</p>';
+      return;
+    }
+    try {
+      const payload = await api(`/tools/state?conversation=${encodeURIComponent(session)}`);
+      renderCodeTools(payload.data || {});
+    } catch (err) {
+      $("#code-tools-state").textContent = "unavailable";
+      $("#code-tools-state").className = "tag err";
+      list.innerHTML = `<p class="muted small">${escapeHtml(err.message)}</p>`;
+    }
+  }
+
+  async function setCodeToolGroup(group, nextState) {
+    const session = state.codeSession;
+    if (!session) return;
+    try {
+      const payload = await api("/tools/state", {
+        method: "POST",
+        body: { conversation: session, group, state: nextState },
+      });
+      renderCodeTools(payload.data || {});
+      toast(`${group} turned ${nextState === "on" ? "on" : "off"}.`);
+    } catch (err) {
+      toast(err.message, true);
+      await refreshCodeTools(session);
+    }
   }
 
   function showCodeEmbedMessage(message, retry = true) {
@@ -2489,6 +2551,7 @@
       const payload = await api("/code/embed", { method: "POST" });
       if (!payload.embed_url) throw new Error("OpenCode did not return an embed URL.");
       state.codeEmbedUrl = payload.embed_url;
+      state.codeSession = payload.session || state.codeSession;
       const frame = $("#code-frame");
       if (force || frame.dataset.url !== payload.embed_url) {
         frame.dataset.url = payload.embed_url;
@@ -2500,6 +2563,7 @@
       $("#code-embed-state").className = "tag ok";
       $("#code-embed-note").textContent =
         `Isolated data: ${payload.data_dir} · Workspace: ${payload.workspace}`;
+      await refreshCodeTools(state.codeSession);
     } catch (err) {
       resetCodeEmbed(err.message, true);
       toast(err.message, true);
@@ -2914,6 +2978,7 @@
     set("#set-workspace", s.workspace_dir);
     set("#set-rea-command", s.rea_command);
     set("#set-rea-version", s.rea_version);
+    set("#set-rea-families", s.rea_tool_families);
     set("#set-ghidra", s.ghidra_path);
     set("#set-gimp-path", s.gimp_path);
     check("#set-gimp-embed", s.gimp_embed);
@@ -2951,6 +3016,7 @@
       workspace_dir: $("#set-workspace").value.trim(),
       rea_command: $("#set-rea-command").value.trim(),
       rea_version: $("#set-rea-version").value.trim(),
+      rea_tool_families: $("#set-rea-families").value.trim(),
       ghidra_path: $("#set-ghidra").value.trim(),
       gimp_path: $("#set-gimp-path").value.trim(),
       gimp_embed: $("#set-gimp-embed").checked,

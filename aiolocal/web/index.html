@@ -415,6 +415,17 @@
         <p id="code-embed-note" class="muted small"></p>
       </div>
 
+      <div class="card">
+        <div class="section-head tight">
+          <h2>Session tools</h2>
+          <span id="code-tools-state" class="tag">not connected</span>
+        </div>
+        <p class="muted small">What this OpenCode session may use. Turning a group off keeps its tools in the catalog and returns a readable refusal, so the model can adapt instead of losing the tool.</p>
+        <div id="code-tools-list" class="tools-list">
+          <p class="muted small">Start OpenCode to load its tool checklist.</p>
+        </div>
+      </div>
+
       <div class="grid two">
         <div class="card">
           <h2>Workspace</h2>
@@ -666,7 +677,10 @@
           <label>REA command (optional)<input id="set-rea-command" type="text" placeholder="npx -y rea-agents mcp"></label>
           <label>REA version (optional)<input id="set-rea-version" type="text" placeholder="latest"></label>
         </div>
-        <label>Ghidra folder (optional)<input id="set-ghidra" type="text" placeholder="C:\ghidra"></label>
+        <div class="row">
+          <label>REA tool families (optional)<input id="set-rea-families" type="text" placeholder="native,enhanced,direct"></label>
+          <label>Ghidra folder (optional)<input id="set-ghidra" type="text" placeholder="C:\ghidra"></label>
+        </div>
 
         <h2>GIMP dock</h2>
         <div class="row">

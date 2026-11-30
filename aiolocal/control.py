@@ -1234,6 +1234,7 @@ async def code_embed(request: Request):
         "isolated": status["isolated"],
         "data_dir": status["data_dir"],
         "workspace": status["workspace"],
+        "session": status.get("session", ""),
     }
 
 

@@ -64,6 +64,17 @@ def test_tool_chain_is_preserved():
     assert plan["tool_tokens"] > 0
 
 
+def test_chat_prompt_states_that_it_has_no_tools():
+    """Chat is the direct-model surface; it must not pretend to own REA tools."""
+    settings = Settings(context_tokens=4096, max_output_tokens=256)
+    messages, _ = assemble(settings, user_text="can you call any REA tools?")
+    system = messages[0]["content"]
+    assert "no tool access" in system
+    assert "Code view" in system
+    assert "REA" in system
+    assert "Never claim to have called a tool" in system
+
+
 def test_memory_hint_can_be_disabled():
     settings = Settings(context_tokens=4096, max_output_tokens=256, memory_hint=False)
     messages, _ = assemble(settings, user_text="hello", items=[])

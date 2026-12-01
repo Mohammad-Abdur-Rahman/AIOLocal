@@ -28,6 +28,9 @@ of being started a second time.
 
 ### Fixed
 
+- **The chat describes its own limits correctly.** When asked about file, shell,
+  web or REA tools, the chat now says plainly that it has none and points to the
+  Code view and the REA panel, instead of listing tools it cannot call.
 - **Knowledge and web results actually reach the model.** The prompt budget
   counted `extra_context` but the renderer never appended it, so a web-search or
   knowledge turn could pass the token check and still show the model nothing.

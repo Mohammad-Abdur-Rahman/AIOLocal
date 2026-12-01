@@ -118,8 +118,9 @@ listed just as plainly.
 | Windows build (PyInstaller onedir) and Linux source build | ✅ |
 | Independent Knowledge library (separate DB, FTS5 + vectors, nested folders, automatic routing, inbox, opt-in per message) | ✅ |
 | Code workspace (OpenCode lifecycle + workspace preview) | ✅ |
-| Session tools checklist: six tool groups switched per conversation (`on`, readable `soft_off`, catalog-removing `hard_off`) | ✅ |
-| Unified chat turn: the chat can hand a turn to the embedded OpenCode session (file tools, REA over MCP, shared web search) | ✅ |
+| Session tools checklist: five tool groups switched per conversation (`on`, readable `soft_off`, catalog-removing `hard_off`) | ✅ |
+| Separate Code view: the embedded OpenCode session has its own UI and never answers normal chat turns | ✅ |
+| Per-message web search checkbox (opt-in in Settings, injected as clearly labelled untrusted text) | ✅ |
 | Per-block document inspection: outline, page blocks and the exact text run inside one bbox | ✅ |
 | VGSP parser (opt-in): delta-vision crops of uncovered figures, described once and stored as figure blocks | ✅ |
 | Reverse engineering (REA MCP stdio client, tool console, lifecycle; also exposed to OpenCode as a native MCP server) | ✅ |
@@ -139,7 +140,7 @@ real views. Only **Audio & video** is under **Planned modules**.
 - Linux x86_64 is supported as a **source build** (Python 3.11+). Only Windows binaries are published.
 - **App bundle** includes server, UI, memory, KB, web search, image proxy, and the GIMP/REA/OpenCode lifecycle managers. It does **not** include OVMS/GIMP/REA/OpenCode binaries or model weights (those are GB-scale/externally licensed).
 - **Automatic setup**: every launch checks the six runtime components (OVMS, portable Node.js, OpenCode, private Python, GIMP 3, Intel OpenVINO GIMP plugin). The Setup page downloads, verifies and unpacks anything missing into app-owned folders under the data directory, with per-component progress and logs. No system-wide install is required.
-- **Automatic hosting**: the app can start/stop/reload its own server (`uvicorn`), manage the GIMP dock (`Win32 SetParent`), and launch REA (`npx -y rea-agents mcp`) when the user presses Start. Settings allow custom executable paths.
+- **Automatic hosting**: the app can start/stop/reload its own server (`uvicorn`), manage the GIMP dock (`Win32 SetParent`), and launch REA when the user presses Start. An installed `rea-agents` package is started directly with the app's portable Node; `npx -y rea-agents mcp` is only the first-run fallback. Settings allow custom executable paths.
 - **Specs-aware model notes**: the Models page shows licence tag, size (`~X GB`), install/load status, and device options for each model. The 9B chat model is recommended for 16 GB + GPU/NPU; the small filing model (`LFM2.5-1.2B`) fits easily alongside.
 - **Models** are not bundled (several GB each). Pull them from the Models page; Stable Diffusion-class generation (planned v2) needs its own disk budget.
 

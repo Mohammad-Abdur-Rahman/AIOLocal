@@ -391,6 +391,75 @@ def test_memory_breakdown_header_is_json(client, env):
     assert response.headers["x-aio-memory-items"] == str(sum(breakdown.values()))
 
 
+def test_web_search_is_opt_in_per_message(client, env):
+    class FakeWeb:
+        def __init__(self):
+            self.calls = []
+
+        def search(self, query, limit=5):
+            self.calls.append((query, limit))
+            return [
+                {
+                    "title": "Fresh result",
+                    "url": "https://example.test/fresh",
+                    "snippet": "A verified current fact.",
+                }
+            ]
+
+    ctx = env["app"].state.ctx
+    fake = FakeWeb()
+    ctx.web_search = fake
+
+    enabled = client.put(
+        "/api/v1/settings",
+        headers=hdr(env),
+        json={"web_search_enabled": True},
+    )
+    assert enabled.status_code == 200, enabled.text
+
+    response = client.post(
+        "/v1/chat/completions",
+        headers=hdr(env, **{"X-AIO-Conversation": "conv-web", "X-AIO-Web": "1"}),
+        json={
+            "model": "fake-model",
+            "messages": [{"role": "user", "content": "what is new today?"}],
+        },
+    )
+    assert response.status_code == 200, response.text
+    assert fake.calls and fake.calls[0][0] == "what is new today?"
+    system = env["upstream"]["last"]["messages"][0]["content"]
+    assert "A verified current fact." in system
+    assert "untrusted" in system.lower()
+
+    # Without the per-message header the search is never run, even when enabled.
+    calls_before = len(fake.calls)
+    client.post(
+        "/v1/chat/completions",
+        headers=hdr(env, **{"X-AIO-Conversation": "conv-web"}),
+        json={
+            "model": "fake-model",
+            "messages": [{"role": "user", "content": "plain chat"}],
+        },
+    )
+    assert len(fake.calls) == calls_before
+
+    # Turning the global permission off disables the header too.
+    client.put(
+        "/api/v1/settings",
+        headers=hdr(env),
+        json={"web_search_enabled": False},
+    )
+    client.post(
+        "/v1/chat/completions",
+        headers=hdr(env, **{"X-AIO-Conversation": "conv-web", "X-AIO-Web": "1"}),
+        json={
+            "model": "fake-model",
+            "messages": [{"role": "user", "content": "search again"}],
+        },
+    )
+    assert len(fake.calls) == calls_before
+
+
 def test_custom_model_scan_and_assign_endpoints(client, env):
     from aiolocal.models import GRAPH_TEMPLATE
 

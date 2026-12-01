@@ -138,12 +138,6 @@ GROUPS: tuple[Group, ...] = (
         description="Read the analysed pages of attached documents.",
         patterns=("document_*",),
     ),
-    Group(
-        name="images",
-        label="Image generation",
-        description="Create or edit images.",
-        patterns=("generate_image", "generate_video", "image_*"),
-    ),
 )
 
 GROUP_NAMES = tuple(group.name for group in GROUPS)

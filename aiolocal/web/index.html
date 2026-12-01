@@ -137,7 +137,7 @@
             <button type="button" id="chat-attach" class="btn ghost small" title="Attach an image for a vision model">Attach image</button>
             <button type="button" id="chat-add-document" class="btn ghost small" title="Read every PDF page with the main vision model and save the result to memory">Add document</button>
             <button type="button" id="chat-doc-scope-toggle" class="btn ghost small" title="Choose which analysed documents this chat may use">Document memory</button>
-            <button type="button" id="chat-tools" class="btn ghost small" title="Send this turn straight to the local model">Tools: off</button>
+            <label class="check inline-check" title="Search the web for this message only. Results are treated as untrusted reference text."><input id="chat-web" type="checkbox"> Web search</label>
             <select id="chat-knowledge" class="compact-select" aria-label="Knowledge collection for this message" title="Reference the knowledge base for this message only">
               <option value="">Knowledge: off</option>
               <option value="auto">Auto (route by folder)</option>
@@ -656,6 +656,7 @@
           <label>Filing model (optional)<input id="set-filing-model" type="text" placeholder="lfm2.5-1.2b"></label>
         </div>
         <label class="check"><input id="set-hint" type="checkbox"> Tell the model when nothing relevant was found</label>
+        <label class="check"><input id="set-web-search" type="checkbox"> Enable web search (the chat Search box decides when it is used)</label>
 
         <h2>Documents</h2>
         <label>Docling executable (optional PDF fallback)<input id="set-docling" type="text" placeholder="docling"></label>

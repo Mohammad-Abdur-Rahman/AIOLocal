@@ -1,19 +1,22 @@
-# Next phase — unified tool-calling chat (v2, source-verified)
+# Next phase — tool-calling surfaces (v2, source-verified)
 
-Status: **through 0.4.4.** P0-1 through P0-4, the checklist (including live
-`hard_off` catalog removal), the AIO plugin, REA over MCP, the unified
-AIO↔OpenCode chat turn and the opt-in VGSP parser are all in the tree and
-covered by tests. What remains opt-in or ahead is noted per section. Every claim
-below was checked against the actual sources on this machine; the evidence is
-cited inline as `file:line`. Anything not backed by a citation is marked
-**unverified**.
+Status: **through 0.4.5.** P0-1 through P0-4, the checklist (including live
+`hard_off` catalog removal), the AIO plugin, REA over MCP and the opt-in VGSP
+parser are all in the tree and covered by tests. **Chat and Code are separate
+surfaces as of 0.4.5:** a normal chat turn always uses AIO's direct model path,
+and the embedded OpenCode session lives only in the Code view. What remains
+opt-in or ahead is noted per section. Every claim below was checked against the
+actual sources on this machine; the evidence is cited inline as `file:line`.
+Anything not backed by a citation is marked **unverified**.
 
 Supersedes v1 of this document. Two v1 assumptions were wrong and are corrected
 here:
 
 1. v1 proposed a Python agent loop that re-implements file/shell tools. That
-   would fork OpenCode's permission, diff and codemode machinery. The chat
-   delegates tool execution to the embedded OpenCode session over its HTTP API.
+   would fork OpenCode's permission, diff and codemode machinery. v2 delegated
+   chat turns to the embedded OpenCode session; 0.4.5 reverses that delegation
+   because replies leaked into the normal chat. The Code view keeps OpenCode and
+   the chat keeps the direct model.
 2. v1 assumed `merge_pages` picks the best source per page. It picks per *page*
    by character count, which structurally cannot prefer a richer *diagram*
    description. Parsing needs a block-level merge.
@@ -114,55 +117,38 @@ intact, then `kick` the tree so parents regenerate from the new leaves.
 
 ---
 
-## 2. Unified chat architecture
+## 2. Two separate surfaces
 
-One window, one conversation. AIO owns memory, knowledge, documents and the
-permission checklist; OpenCode owns code execution.
+The 0.4.5 user decision is explicit: normal chat must not be answered by
+OpenCode. A reply from the Code session appearing in the chat was unacceptable,
+even when tool execution worked. The surfaces are therefore split:
 
 ```
-┌ AIO UI (single chat) ──────────────────────────────┐
-│ message → /v1/chat/completions (gateway)           │
-│ tool cards ← SSE  tool_start / tool_result         │
-└───────────────┬────────────────────────────────────┘
-                │
-        ┌───────▼────────┐   prompt + tools   ┌──────────────────┐
-        │ gateway.py     │───────────────────►│ OpenCode session │
-        │ (memory, KB,   │◄───────────────────│  (HTTP, loopback)│
-        │  web policy)   │   tool_calls       └────────┬─────────┘
-        └───────┬────────┘                            │ MCP (stdio)
-                │ tools it owns                       ▼
-                │                            ┌──────────────────┐
-                │                            │ rea-agents mcp   │
-                │                            └──────────────────┘
-                ▼
-      document.* / memory.* / image.*
+┌ AIO chat ───────────────────────────────────────────┐
+│ message → /v1/chat/completions (gateway)            │
+│ memory + KB + per-message web search → direct model │
+└─────────────────────────────────────────────────────┘
+
+┌ Code view ──────────────────────────────────────────┐
+│ embedded OpenCode UI → opencode serve (loopback)    │
+│ file/shell/code tools + REA over MCP                │
+└─────────────────────────────────────────────────────┘
 ```
 
-**Delegation rule.** A tool belongs to exactly one executor:
+**Delegation rule.** A tool belongs to exactly one surface:
 
 | Tool group | Executor | Why |
 | --- | --- | --- |
-| `read/grep/glob/edit/patch/write/bash`, skills, subagents | OpenCode | Permission model, diffs, codemode already exist |
-| REA families (19) | OpenCode via MCP | REA advertises its own tools; AIO only chooses families |
-| `document.*` (page text, regions, index) | AIO | Owned by `documents.py` |
-| `memory.*` (recall, outline) | AIO | Owned by `memory/` |
-| `image.generate`, knowledge search | AIO | Owned by `images.py`, `knowledge.py` |
-| `websearch` | AIO policy, OpenCode surface | One switch must govern both (§4) |
+| `read/grep/glob/edit/patch/write/bash`, skills, subagents | OpenCode (Code view only) | Permission model, diffs, codemode already exist |
+| REA families (19) | OpenCode via MCP, and AIO's own REA console | REA advertises its own tools; AIO only chooses families |
+| `document.*` (page text, regions, index) | AIO chat | Owned by `documents.py` |
+| `memory.*` (recall, outline) | AIO chat | Owned by `memory/` |
+| `image.generate`, knowledge search | AIO chat | Owned by `images.py`, `knowledge.py` |
+| `websearch` | AIO chat per-message checkbox; OpenCode's own provider in the Code view | The two switches are independent; the chat header is `X-AIO-Web: 1` |
 
-**Transport.** `CodeWorkspace` already starts `opencode serve` on a loopback port
-with a password (`code.py:441-526`), writes its config (`code.py:637-674`), and
-already has an authenticated client: `CodeWorkspace._api` sends
-`Authorization: Basic opencode:<password>` (`code.py:315-337`). The gateway reuses
-that client. No new process, no new port, no new credential.
-
-**AIO-native tools reach OpenCode as tools.** Two options; option B is chosen:
-
-- **A (rejected)** — inject AIO tools into the OpenCode catalog by writing a
-  plugin that proxies to AIO. Extra hop, and the tool then appears twice.
-- **B (chosen)** — AIO keeps its tools in its own gateway catalog
-  (`tools=[...]` on the upstream request) and lets the *model* choose. OpenCode
-  tools arrive through the same `tools` array because OpenCode is the model's
-  only tool executor. The gateway never re-implements a file tool.
+**Transport.** `CodeWorkspace` still starts `opencode serve` on a loopback port
+with a password (`code.py`), writes its config, and exposes the embedded UI. The
+gateway no longer calls its prompt API, so no Code reply can enter the chat.
 
 ---
 
@@ -198,11 +184,12 @@ updated_at)`. Written by `POST /api/v1/tools/state`, read by the plugin. Absent
 rows mean the group default.
 
 **UI (no clutter).** The Code view has one compact **Session tools** card under
-the embedded OpenCode frame. Its header shows `N of 6 groups on`; the card lists
+the embedded OpenCode frame. Its header shows `N of 5 groups on`; the card lists
 one checkbox row per group with a one-line description. A checkbox maps to
 `on` / `soft_off`. Tool names are matched by glob patterns in `tools.py`, and
 the most specific pattern wins, so `document_read` belongs to Documents rather
-than Coding.
+than Coding. Image generation is **not** a group: OpenCode's model cannot create
+images, so the chat's image view owns that capability alone.
 
 ---
 
@@ -225,9 +212,10 @@ disabling must not inform OpenCode.
   so the model can adapt.
 - When the switch is on, OpenCode keeps using its own configured websearch
   provider. Sharing AIO's engine (calling `POST /api/v1/web/search` with the
-  local token) is still **not implemented**; today the two switches are
-  independent, and the AIO switch governs AIO chat while the Tools panel
-  governs the OpenCode session.
+  local token) is still **not implemented**; the two switches are independent.
+  In the chat, a per-message **Web search** checkbox sends `X-AIO-Web: 1`, and
+  the turn only searches when the global `web_search_enabled` setting is also
+  on. Results are injected as untrusted reference text for that turn only.
 
 ---
 
@@ -282,8 +270,12 @@ block work.
   "servers": {
     "rea": {
       "type": "local",
-      "command": ["npx", "-y", "rea-agents@6.10.1", "mcp"],
-      "environment": { "GHIDRA_INSTALL_DIR": "…", "REA_MCP_TOOL_FAMILIES": "native,enhanced,direct" }
+      "command": ["<data>\\tools\\node\\node-v24.22.2-win-x64\\node.exe",
+                  "<npm cache>\\_npx\\<hash>\\node_modules\\rea-agents\\scripts\\rea.mjs",
+                  "mcp"],
+      "environment": { "PATH": "<data>\\tools\\node\\node-v24.22.2-win-x64;…",
+                       "GHIDRA_INSTALL_DIR": "…",
+                       "REA_MCP_TOOL_FAMILIES": "native,enhanced,direct" }
     }
   }
 }
@@ -390,6 +382,20 @@ and monotonic and never loses a leaf. Both are recursive and lossless; only the
 grouping differs. A future `cluster` roll-up mode could add the UMAP+GMM
 grouping behind a setting without changing the leaves.
 
+**Reading several trees in one budget.** RAPTOR selects relevant nodes and then
+follows them down to leaves. `_tree_items` now does the same across the *whole*
+memory set: it takes one hit per tree per depth (chat tree, each opted-in
+document tree), best first, instead of sorting every hit globally and letting a
+large PDF crowd out the conversation. The assembler still trims the combined
+list by token budget, so breadth never costs the current message.
+
+**Finished task results.** A strict task's summary is the folded index, not the
+raw chunk text. Retrieval gives `summary_kind="task"` items their own budget
+slice (like document summaries) and labels them as the authoritative deliverable.
+A follow-up that mentions a draft, index or final list is intercepted before a
+new task starts and answered from `ResponseTaskWorker.draft()`, which re-folds
+the saved chunks deterministically.
+
 ---
 
 ## 8. Rollout
@@ -398,9 +404,9 @@ grouping behind a setting without changing the leaves.
 2. **P0-2** MinerU `mineru-kit … -f zip`; zip reader test — **done**.
 3. **P0-3** block-level merge; provenance — **done**.
 4. **P0-4** node invalidation on re-parse — **done**.
-5. AIO plugin + MCP config in `write_config()` — **done**; the unified chat turn
-   delegates to OpenCode and falls back to the direct model path when it is
-   stopped.
+5. AIO plugin + MCP config in `write_config()` — **done**. The unified chat turn
+   was removed in 0.4.5: the Code view owns OpenCode, and chat always uses the
+   direct model.
 6. Checklist table + Code-view panel — **done**, including live `hard_off`
    catalog removal.
 7. VGSP pipeline behind `document_vision_mode = vgsp` — **done and opt-in**;

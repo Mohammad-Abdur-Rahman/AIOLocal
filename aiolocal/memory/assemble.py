@@ -82,6 +82,7 @@ def _render_system(
     items: list[MemoryItem],
     history: list[dict],
     mode: str,
+    extra_context: str = "",
 ) -> str:
     parts = [BASE_SYSTEM, MODE_INSTRUCTIONS.get(mode, MODE_INSTRUCTIONS["chat"])]
     parts.append(
@@ -113,6 +114,14 @@ def _render_system(
                 parts.append(f"### Document excerpt — {item.title}\n{item.body}\n")
             elif item.summary_kind == "tree_chunk":
                 parts.append(f"### Exact exchange\n{item.body}\n")
+            elif item.summary_kind == "task":
+                parts.append(
+                    "### Finished task result — "
+                    f"{item.title}\n"
+                    "This is the saved deliverable of a completed task. Read it as the "
+                    "authoritative result; do not redo the task.\n"
+                    f"{item.body}\n"
+                )
             elif item.kind == "summary":
                 tag = f"  [{item.topic}]" if item.topic else ""
                 parts.append(f"### Summary — {item.title}{tag}\n{item.body}\n")
@@ -137,6 +146,11 @@ def _render_system(
         "- Do not invent memories. If the retrieved memory is empty, say you do not know.\n"
         "- Cite memory ids only when the user asks what you remember.\n"
     )
+    if extra_context:
+        # Knowledge-base and web-search results are per-message context. They
+        # were already counted against the budget, so they must actually be
+        # rendered or the model never sees them.
+        parts.append("\n" + extra_context)
     return "".join(parts)
 
 
@@ -272,6 +286,8 @@ def assemble(
 
     documents = [i for i in items if _is_document(i)]
     other_summaries = [i for i in summaries if not _is_document(i)]
+    task_results = [i for i in other_summaries if i.summary_kind == "task"]
+    other_summaries = [i for i in other_summaries if i.summary_kind != "task"]
 
     # Document summaries are the complete analysis of a PDF the user attached.
     # They are large and must not be crowded out by incidental exact excerpts, so
@@ -284,6 +300,18 @@ def assemble(
             documents, document_budget, newest_first=False, keep_top=True
         )
         remaining -= document_used
+
+    # A finished task's folded index (or draft) is a deliverable, not an
+    # incidental summary. Give it its own slice so a long attachment cannot push
+    # the answer the user asked for out of the prompt.
+    chosen_tasks: list[MemoryItem] = []
+    task_used = 0
+    if task_results:
+        task_budget = min(int(available * 0.40), max(0, remaining))
+        chosen_tasks, task_used = _trim_items(
+            task_results, task_budget, newest_first=False, keep_top=True
+        )
+        remaining -= task_used
 
     summary_budget = min(int(available * 0.35), max(0, remaining))
     chosen_summaries, summary_used = _trim_items(
@@ -299,31 +327,41 @@ def assemble(
         trims.append("history")
     if len(chosen_documents) < len(documents):
         trims.append("document")
+    if len(chosen_tasks) < len(task_results):
+        trims.append("task")
     if len(chosen_summaries) < len(other_summaries):
         trims.append("summary")
     if len(chosen_exact) < len(exact):
         trims.append("exact")
-    chosen_memory = chosen_documents + chosen_summaries + chosen_exact
+    chosen_memory = chosen_documents + chosen_tasks + chosen_summaries + chosen_exact
     for _ in range(24):
-        rendered = _render_system(settings, chosen_memory, chosen_history, mode)
+        rendered = _render_system(
+            settings, chosen_memory, chosen_history, mode, extra_context
+        )
         total = estimate_tokens(rendered) + input_tokens + tool_tokens
         if total <= settings.context_tokens - output_tokens:
             break
         if chosen_exact:
             chosen_exact.pop()
-            chosen_memory = chosen_documents + chosen_summaries + chosen_exact
+            chosen_memory = chosen_documents + chosen_tasks + chosen_summaries + chosen_exact
             trims.append("exact")
         elif chosen_summaries:
             chosen_summaries.sort(key=lambda i: i.score)
             chosen_summaries.pop(0)
-            chosen_memory = chosen_documents + chosen_summaries + chosen_exact
+            chosen_memory = chosen_documents + chosen_tasks + chosen_summaries + chosen_exact
             trims.append("summary")
+        elif chosen_tasks:
+            # Keep the newest/highest-ranked task result; drop the others first.
+            chosen_tasks.sort(key=lambda i: i.score)
+            chosen_tasks.pop(0)
+            chosen_memory = chosen_documents + chosen_tasks + chosen_summaries + chosen_exact
+            trims.append("task")
         elif chosen_documents:
             # Truncate the document note as a last resort instead of dropping it.
             document = chosen_documents[0]
             shorter = truncate_tokens(document.body, max(1, document.tokens // 2))
             chosen_documents = [_clone_item(document, shorter)]
-            chosen_memory = chosen_documents + chosen_summaries + chosen_exact
+            chosen_memory = chosen_documents + chosen_tasks + chosen_summaries + chosen_exact
             trims.append("document")
         elif chosen_history:
             chosen_history.pop(0)
@@ -331,7 +369,9 @@ def assemble(
         else:
             raise _too_large(input_tokens + tool_tokens, available)
 
-    rendered = _render_system(settings, chosen_memory, chosen_history, mode)
+    rendered = _render_system(
+        settings, chosen_memory, chosen_history, mode, extra_context
+    )
 
     messages: list[dict] = [{"role": "system", "content": rendered}]
     messages.append({"role": "user", "content": user_text})
@@ -347,11 +387,13 @@ def assemble(
         "tool_tokens": tool_tokens,
         "history_tokens": history_used,
         "document_tokens": document_used,
+        "task_tokens": task_used,
         "summary_tokens": summary_used,
         "exact_tokens": exact_used,
         "system_tokens": estimate_tokens(rendered),
         "history_count": len(chosen_history),
         "document_ids": [i.id for i in chosen_documents],
+        "task_ids": [i.id for i in chosen_tasks],
         "summary_ids": [i.id for i in chosen_summaries],
         "exact_ids": [i.id for i in chosen_exact],
         "trims": trims,

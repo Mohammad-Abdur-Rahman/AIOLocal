@@ -18,7 +18,6 @@ import httpx
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 
-from . import tools
 from .context import AppContext
 from .errors import safe_failure
 from .llm import UpstreamError
@@ -825,6 +824,162 @@ def _fold_strict_index(text: str, *, user_text: str = "", total_pages: int = 0) 
     return "\n".join(out) + "\n"
 
 
+_TASK_FOLLOWUP_HINTS = (
+    "draft",
+    "index",
+    "final list",
+    "final answer",
+    "final result",
+    "already",
+    "check your memory",
+    "use that",
+    "you made",
+    "you already",
+    "the list",
+    "give me the list",
+    "finished",
+)
+
+
+def _looks_like_task_followup(text: str) -> bool:
+    """True when the user is asking for a task they already ran, not a new job."""
+    low = str(text or "").lower()
+    return any(hint in low for hint in _TASK_FOLLOWUP_HINTS)
+
+
+def _topic_set(topics) -> set[str]:
+    out: set[str] = set()
+    for topic in topics or []:
+        text = re.sub(r"[^a-z0-9]+", " ", str(topic).lower()).strip()
+        # "1. Raster" and "Raster" are the same topic; the model and the user
+        # often disagree only about the list numbering.
+        text = re.sub(r"^\d+\s+", "", text).strip()
+        if text:
+            out.add(text)
+    return out
+
+
+def _same_task_scope(existing: dict, document_ids: list[str], topics: list[str]) -> bool:
+    """Whether a new instruction is the same job as an existing task.
+
+    The document set has to match exactly. Topics may be omitted by a follow-up
+    ("give me the finished index"), so that case is treated as the same job; only
+    a *different* non-empty topic list means the user is asking for new work.
+    """
+    have = {str(d) for d in (existing.get("document_ids") or [])}
+    want = {str(d) for d in (document_ids or [])}
+    if have and want and have != want:
+        return False
+    old_topics = _topic_set(existing.get("topics"))
+    new_topics = _topic_set(topics)
+    if old_topics and new_topics and not (new_topics <= old_topics or old_topics <= new_topics):
+        return False
+    return True
+
+
+def _existing_done_task(
+    ctx: AppContext, conversation_id: str, document_ids: list[str], topics: list[str]
+) -> dict | None:
+    """The newest finished task that covers the same documents and topics."""
+    if ctx.tasks is None:
+        return None
+    try:
+        rows = ctx.tasks.list(conversation_id=conversation_id, limit=20)
+    except Exception:
+        return None
+    for task in rows:
+        if str(task.get("state") or "") != "done":
+            continue
+        if not task.get("total_units"):
+            continue
+        if _same_task_scope(task, document_ids, topics):
+            return task
+    return None
+
+
+def _finished_task_response(
+    ctx: AppContext,
+    *,
+    conversation_id: str,
+    request_id: str,
+    task: dict,
+    text: str,
+    user_text: str,
+    model: str,
+    stream: bool,
+):
+    """Serve a finished task's folded deliverable without drafting it again.
+
+    A second 584-page classification is slow, expensive and produces a second
+    draft that disagrees with the first. The deterministic draft already on disk
+    is the answer, so it is returned and archived like any other reply.
+    """
+    title = str(task.get("title") or "the finished task")
+    units = int(task.get("total_units") or 0)
+    content = (
+        "I already finished this task, so I am reading the saved result instead "
+        "of starting it again.\n\n"
+        f"**Task:** {title}\n"
+        f"**Scope:** {units} unit(s)\n\n"
+        f"{text.strip()}"
+    )
+    user_msg_id, _ = store.archive_message(
+        ctx.db,
+        conversation_id=conversation_id,
+        role="user",
+        content=user_text,
+        source="api",
+        request_id=request_id,
+        embed_dim=ctx.settings.embed_dim,
+    )
+    assistant_id, _ = store.archive_message(
+        ctx.db,
+        conversation_id=conversation_id,
+        role="assistant",
+        content=content,
+        source="api",
+        request_id=request_id,
+        meta={"model": model, "task_id": str(task.get("id") or "")},
+        embed_dim=ctx.settings.embed_dim,
+    )
+    _enqueue_filing(
+        ctx,
+        conversation_id=conversation_id,
+        user_message_id=user_msg_id,
+        assistant_message_id=assistant_id,
+        user_text=user_text,
+        assistant_text=content,
+    )
+    data = {
+        "id": f"chatcmpl-{request_id}",
+        "object": "chat.completion",
+        "created": int(time.time()),
+        "model": model,
+        "choices": [
+            {
+                "index": 0,
+                "message": {"role": "assistant", "content": content},
+                "finish_reason": "stop",
+            }
+        ],
+    }
+    headers = {
+        **plan_headers(conversation_id, request_id),
+        "X-AIO-Task": str(task.get("id") or ""),
+    }
+    if stream:
+        return StreamingResponse(
+            _replay_stream(data, request_id, model),
+            media_type="text/event-stream",
+            headers={
+                **headers,
+                "Cache-Control": "no-cache, no-transform",
+                "X-Accel-Buffering": "no",
+            },
+        )
+    return JSONResponse(content={**data, "task": task}, headers=headers)
+
+
 def _maybe_start_task(
     ctx: AppContext, body: dict, request: Request, messages: list[dict]
 ):
@@ -850,9 +1005,31 @@ def _maybe_start_task(
     total_pages = _bulk_pages(ctx, document_ids)
     topics = _extract_topics(user_text)
     strict = looks_like_strict_index(user_text, total_pages, topics)
-    if not forced and not strict and not looks_like_bulk_task(
-        user_text, total_pages=total_pages
+    bulk = looks_like_bulk_task(user_text, total_pages=total_pages)
+
+    # A follow-up on a job that already finished must read the saved deliverable.
+    # Starting it again would take another long run and produce a second draft
+    # that disagrees with the first. An explicit ``x-aio-task: 1`` still forces a
+    # fresh run for a user who really wants one.
+    existing = _existing_done_task(ctx, conversation_id, document_ids, topics)
+    if existing is not None and not forced and (
+        strict or bulk or _looks_like_task_followup(user_text)
     ):
+        draft = ctx.tasks.draft(existing["id"])
+        text = str((draft or {}).get("text") or "").strip()
+        if text:
+            return _finished_task_response(
+                ctx,
+                conversation_id=conversation_id,
+                request_id=new_id(),
+                task=existing,
+                text=text,
+                user_text=user_text,
+                model=str(body.get("model") or ""),
+                stream=bool(body.get("stream", False)),
+            )
+
+    if not forced and not strict and not bulk:
         return None
     if not document_ids:
         return None
@@ -1031,115 +1208,6 @@ async def _replay_stream(data: dict, request_id: str, model: str) -> AsyncIterat
     yield "data: [DONE]\n\n"
 
 
-def _wants_code_turn(ctx: AppContext, headers: dict, classification: str) -> bool:
-    """Whether this turn should run through the embedded OpenCode session.
-
-    Off unless the client opts in (``X-AIO-Code: 1`` or ``X-AIO-Mode: code``)
-    and OpenCode is actually running. A tool-loop or document turn always stays
-    on its own path: an external client that manages its own tools must keep
-    talking to the upstream model.
-    """
-    if classification != "chat":
-        return False
-    workspace = getattr(ctx, "code_ws", None)
-    if workspace is None or not workspace.running():
-        return False
-    if str(headers.get("x-aio-code") or "") == "1":
-        return True
-    return str(headers.get("x-aio-mode") or "").lower() == "code"
-
-
-def _delegate_prompt(prompt_messages: list[dict]) -> str:
-    """Flatten the assembled prompt into the one block OpenCode expects.
-
-    Only the system context and the newest user turn are sent. The OpenCode
-    session is per-conversation (``metadata.aio_conversation``) and keeps the
-    history itself, so re-sending AIO's turns would duplicate every earlier
-    exchange in the model's context.
-    """
-    system_parts: list[str] = []
-    user_text = ""
-    for message in prompt_messages:
-        if not isinstance(message, dict):
-            continue
-        role = str(message.get("role") or "")
-        content = message.get("content")
-        if role == "system":
-            if isinstance(content, str) and content.strip():
-                system_parts.append(content.strip())
-        elif role == "user":
-            if isinstance(content, str) and content.strip():
-                user_text = content.strip()
-            elif isinstance(content, list):
-                texts = [
-                    str(part.get("text") or "")
-                    for part in content
-                    if isinstance(part, dict) and part.get("type") == "text"
-                ]
-                joined = "\n".join(text for text in texts if text.strip()).strip()
-                if joined:
-                    user_text = joined
-    if system_parts:
-        return "\n\n".join(system_parts) + "\n\n" + user_text
-    return user_text
-
-
-def _code_turn(
-    ctx: AppContext, conversation_id: str, request_id: str, payload: dict
-) -> tuple[dict | None, list[dict]]:
-    """Run one turn through OpenCode's agent loop as an OpenAI-shaped reply.
-
-    AIO has already archived the user turn and assembled the prompt. OpenCode
-    owns tool execution, so the assembled context and the newest user message go
-    to the per-conversation session with the checklist's hard-off rules; the
-    finished text comes back and the caller archives and files it exactly like an
-    upstream answer. Any failure returns ``(None, [])`` so the caller can fall
-    back to the direct model path instead of failing the chat.
-    """
-    workspace = getattr(ctx, "code_ws", None)
-    if workspace is None or not workspace.running():
-        return None, []
-    prompt = _delegate_prompt(payload.get("messages") or [])
-    if not prompt:
-        return None, []
-    try:
-        rules = tools.rules(ctx.db, conversation_id)
-    except Exception:
-        rules = []
-    try:
-        result = workspace.prompt_conversation(conversation_id, prompt, rules)
-    except Exception:
-        return None, []
-    text = str((result or {}).get("text") or "").strip()
-    if not text:
-        return None, []
-    model = str(payload.get("model") or "")
-    code_tools = list((result or {}).get("tools") or [])
-    data = {
-        "id": f"chatcmpl-{request_id}",
-        "object": "chat.completion",
-        "created": int(time.time()),
-        "model": model,
-        "choices": [
-            {
-                "index": 0,
-                "message": {
-                    "role": "assistant",
-                    "content": text,
-                    # A non-standard marker: these tools already ran inside
-                    # OpenCode, so they are never replayed as OpenAI tool_calls.
-                    "aio_code": {
-                        "session": str((result or {}).get("session") or ""),
-                        "tools": code_tools,
-                    },
-                },
-                "finish_reason": "stop",
-            }
-        ],
-    }
-    return data, code_tools
-
-
 @router.post("/v1/chat/completions")
 async def chat_completions(request: Request):
     ctx: AppContext = request.app.state.ctx
@@ -1175,13 +1243,6 @@ async def chat_completions(request: Request):
         total_pages = _bulk_pages(ctx, store.conversation_documents(ctx.db, conversation_id))
 
     data: dict | None = None
-    if _wants_code_turn(ctx, headers, classification):
-        # Unified chat: the embedded OpenCode session runs the tools, then its
-        # answer is archived and filed exactly like a direct model answer.
-        data, code_tools = _code_turn(ctx, conversation_id, request_id, payload)
-        if data is not None:
-            plan["code_delegated"] = True
-            plan["code_tools"] = code_tools
 
     if data is None and stream and not fold:
         try:

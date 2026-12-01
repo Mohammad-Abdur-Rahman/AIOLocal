@@ -28,9 +28,52 @@ def test_rea_uses_portable_node_and_npx_cli(tmp_path: Path):
     )
     reverse = ReverseEngineering(store, paths)
     command, display = reverse._command()
-    assert command == [str(node), str(cli), "-y", "rea-agents@1.2.3", "mcp"]
+    assert command == [
+        str(node), str(cli), "-y", "--prefer-offline", "rea-agents@1.2.3", "mcp"
+    ]
     assert display == "npx -y rea-agents@1.2.3 mcp"
     assert reverse._portable_node() == node
+
+
+def test_installed_rea_package_runs_directly_with_portable_node(tmp_path: Path):
+    paths = Paths.create(tmp_path / "data")
+    store = SettingsStore(paths)
+    store.save(Settings())
+    node = _stub(paths.tools_dir / "node" / "node-v24.22.2-win-x64" / "node.exe")
+    package = paths.tools_dir / "rea" / "node_modules" / "rea-agents"
+    _stub(
+        package / "package.json",
+        '{"name": "rea-agents", "version": "7.0.0"}',
+    )
+    script = _stub(package / "scripts" / "rea.mjs")
+
+    command, display = ReverseEngineering(store, paths)._command()
+
+    assert command == [str(node), str(script), "mcp"]
+    assert "installed" in display
+
+
+def test_rea_package_is_found_in_the_npx_cache(tmp_path: Path, monkeypatch):
+    from aiolocal.reverse import resolve_rea_package
+
+    local = tmp_path / "local"
+    package = local / "npm-cache" / "_npx" / "abc123" / "node_modules" / "rea-agents"
+    _stub(package / "package.json", '{"name": "rea-agents", "version": "9.9.9"}')
+    _stub(package / "scripts" / "rea.mjs")
+    monkeypatch.setenv("LOCALAPPDATA", str(local))
+    monkeypatch.setenv("APPDATA", str(tmp_path / "roaming"))
+
+    assert resolve_rea_package(None) == package
+    assert resolve_rea_package(None, "9.9.9") == package
+    assert resolve_rea_package(None, "1.0.0") is None
+
+
+def test_rea_environment_puts_portable_node_first(tmp_path: Path):
+    paths = Paths.create(tmp_path / "data")
+    node = _stub(paths.tools_dir / "node" / "node-v24.22.2-win-x64" / "node.exe")
+    env = rea_environment(Settings(), None, paths.tools_dir)
+    assert env["PATH"].split(";")[0].endswith("node-v24.22.2-win-x64")
+    assert str(node.parent) in env["PATH"]
 
 
 def test_rea_status_marks_portable_node(tmp_path: Path):

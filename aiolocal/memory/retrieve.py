@@ -323,7 +323,9 @@ def _tree_items(
 
     items: list[MemoryItem] = []
     usage: list[list[str]] = []
+    grouped: list[list[MemoryItem]] = []
     for kind, tree_id in searches:
+        group: list[MemoryItem] = []
         try:
             hits = tree.backtrace(db, tree_id, query, limit=limit)
         except Exception:
@@ -342,24 +344,46 @@ def _tree_items(
                 summary_kind = "tree_node"
                 item_id = f"tree-node:{hit.id}"
                 usage.append([tree_id, hit.id])
-            items.append(
-                MemoryItem(
-                    kind="summary",
-                    id=item_id,
-                    title=title,
-                    body=hit.body,
-                    score=hit.score,
-                    created_at=0,
-                    salience=0.6,
-                    tokens=hit.tokens or estimate_tokens(hit.body),
-                    summary_kind=summary_kind,
-                )
+            entry = MemoryItem(
+                kind="summary",
+                id=item_id,
+                title=title,
+                body=hit.body,
+                score=hit.score,
+                created_at=0,
+                salience=0.6,
+                tokens=hit.tokens or estimate_tokens(hit.body),
+                summary_kind=summary_kind,
             )
+            group.append(entry)
+            items.append(entry)
+        if group:
+            group.sort(key=lambda i: i.score, reverse=True)
+            grouped.append(group)
 
-    items.sort(key=lambda i: i.score, reverse=True)
-    # Keep at most `limit` items overall but never let one tree crowd out the
-    # other: they answer different questions.
-    return items[: max(1, limit)], usage
+    # RAPTOR-style navigation: read every tree, not just the one with the
+    # highest single score. A chat tree and a document tree answer different
+    # questions, and a large PDF would otherwise crowd the conversation (or the
+    # task index) out of the fixed item limit. Take one hit per tree per depth,
+    # best first, until the limit is full; the planner then trims by token budget.
+    selected: list[MemoryItem] = []
+    depth = 0
+    while len(selected) < max(1, limit):
+        added = False
+        for group in grouped:
+            if len(selected) >= max(1, limit):
+                break
+            if depth < len(group):
+                selected.append(group[depth])
+                added = True
+        if not added:
+            break
+        depth += 1
+    if not selected:
+        items.sort(key=lambda i: i.score, reverse=True)
+        selected = items[: max(1, limit)]
+    selected.sort(key=lambda i: i.score, reverse=True)
+    return selected, usage
 
 
 def _norm_body(text: str) -> str:

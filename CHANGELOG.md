@@ -6,6 +6,49 @@ All notable changes to AIO Local are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.4.5] - 2026-12-01
+
+Separation pass: normal chat is a direct-model surface again, the Code view keeps
+OpenCode to itself, and a finished long task is read from its saved draft instead
+of being started a second time.
+
+### Changed
+
+- **Chat no longer delegates to OpenCode.** The Tools switch, the `X-AIO-Code`
+  header and the gateway's `_code_turn` path are gone. A normal chat turn always
+  uses the assembled memory prompt and the direct model. The Code view and its
+  embedded OpenCode session are unchanged and remain a separate surface.
+- **Web search is an explicit per-message checkbox.** It is separate from
+  OpenCode, off by default, and only runs when *both* the global
+  `web_search_enabled` setting and the message's `X-AIO-Web: 1` header are set.
+  Results are injected as clearly labelled untrusted text for that turn only.
+- **Image generation left the tools checklist.** OpenCode's model cannot create
+  images, so the group only promised a capability the surface does not have. The
+  chat's own image generator is untouched.
+
+### Fixed
+
+- **Knowledge and web results actually reach the model.** The prompt budget
+  counted `extra_context` but the renderer never appended it, so a web-search or
+  knowledge turn could pass the token check and still show the model nothing.
+- **REA starts in about a second.** An installed `rea-agents` package is now
+  launched directly with the app's portable Node instead of through `npx`. The
+  npx shim was selecting the unsupported system Node (26.7.0) and a first-run
+  install could exceed the old 90-second initialize timeout. OpenCode's
+  `mcp.servers.rea` entry uses the same direct command and gets the portable
+  Node first on `PATH`; the initialize timeout is 240 seconds for the fallback.
+- **A finished task is served, not re-run.** A follow-up such as "check your
+  memory, you already made a draft" or "give me the final list" now returns the
+  saved folded result for the same documents and topics. Duplicate long tasks are
+  refused, and an explicit `X-AIO-Task: 1` still forces a fresh run.
+- **A strict-index task's stored summary is the folded deliverable.** Page lists
+  are sorted and de-duplicated per topic before the summary and the task file are
+  written, so later retrieval cannot hand the model raw duplicate page numbers.
+- **Memory reads every tree within the budget.** Retrieval now interleaves tree
+  hits (one per tree per depth) instead of letting one large document tree crowd
+  out the chat tree, and finished task results get their own guaranteed prompt
+  slice labelled as the authoritative result.
+
 ## [0.4.4] - 2026-11-30
 
 Post-0.4.3 correctness pass: the memory view now shows everything, roll-ups

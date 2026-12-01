@@ -16,7 +16,6 @@
     streaming: false,
     controller: null,
     chatImage: null,
-    chatTools: false,
     chatDocJob: null,
     chatDocTimer: null,
     chatTask: null,
@@ -327,6 +326,16 @@
     $("#model-pill").textContent = chatEntry ? (chatEntry.name || chatId) : (chatId || "no model");
     $("#mem-pill").textContent = settings.memory_enabled === false ? "memory off" : "memory on";
 
+    const webBox = $("#chat-web");
+    if (webBox) {
+      const allowed = settings.web_search_enabled === true;
+      webBox.disabled = !allowed;
+      if (!allowed) webBox.checked = false;
+      webBox.title = allowed
+        ? "Search the web for this message only. Results are treated as untrusted reference text."
+        : "Turn on web search in Settings first.";
+    }
+
     if (payload.paths) state.paths = payload.paths;
   }
 
@@ -619,20 +628,6 @@
     }
   }
 
-  function setChatTools(on) {
-    state.chatTools = Boolean(on);
-    const button = $("#chat-tools");
-    if (!button) return;
-    button.textContent = state.chatTools ? "Tools: on" : "Tools: off";
-    button.classList.toggle("primary", state.chatTools);
-    // Keep exactly one visual state: primary (filled) when on, ghost when off.
-    // Removing ghost while primary avoids the transparent-background override.
-    button.classList.toggle("ghost", !state.chatTools);
-    button.title = state.chatTools
-      ? "This turn runs in OpenCode: it can read and edit files, run commands and call REA."
-      : "Send this turn straight to the local model.";
-  }
-
   async function sendMessage() {
     const promptEl = $("#prompt");
     const image = state.chatImage;
@@ -702,7 +697,8 @@
     };
     const knowledge = $("#chat-knowledge") ? $("#chat-knowledge").value : "";
     if (knowledge) headers["X-AIO-Knowledge"] = knowledge;
-    if (state.chatTools) headers["X-AIO-Code"] = "1";
+    const webSearch = $("#chat-web");
+    if (webSearch && webSearch.checked) headers["X-AIO-Web"] = "1";
 
     try {
       const res = await fetch("/v1/chat/completions", {
@@ -3003,6 +2999,7 @@
     set("#set-temp", s.temperature);
     check("#set-memory", s.memory_enabled);
     check("#set-hint", s.memory_hint);
+    check("#set-web-search", s.web_search_enabled === true);
     set("#set-docling", s.docling_path);
     set("#set-mineru", s.mineru_path);
     set("#set-doc-vision-mode", s.document_vision_mode || "auto");
@@ -3041,6 +3038,7 @@
       temperature: parseFloat($("#set-temp").value),
       memory_enabled: $("#set-memory").checked,
       memory_hint: $("#set-hint").checked,
+      web_search_enabled: $("#set-web-search").checked,
       docling_path: $("#set-docling").value.trim(),
       mineru_path: $("#set-mineru").value.trim(),
       document_vision_mode: $("#set-doc-vision-mode").value,
@@ -3351,7 +3349,6 @@
     $("#custom-model-list").addEventListener("click", customActions);
     $("#modal-body").addEventListener("click", customActions);
     $("#chat-model").addEventListener("change", () => saveChatModel($("#chat-model").value));
-    $("#chat-tools").addEventListener("click", () => setChatTools(!state.chatTools));
     $("#img-model").addEventListener("change", () => saveImageChoice("image_model", $("#img-model").value));
     $("#img-edit-model").addEventListener("change", () => saveImageChoice("image_edit_model", $("#img-edit-model").value));
     $("#ovms-start").addEventListener("click", async () => {

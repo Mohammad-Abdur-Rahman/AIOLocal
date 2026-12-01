@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import threading
 import time
 from pathlib import Path
@@ -7,7 +8,7 @@ from pathlib import Path
 from aiolocal.config import Paths, Settings, SettingsStore
 from aiolocal.db import Database
 from aiolocal.memory import store
-from aiolocal.tasks import ResponseTaskWorker, looks_like_bulk_task
+from aiolocal.tasks import ResponseTask, ResponseTaskWorker, looks_like_bulk_task
 
 
 def make_env(tmp_path: Path) -> tuple[ResponseTaskWorker, Database, Paths]:
@@ -180,6 +181,72 @@ def test_resume_retires_a_worker_that_is_still_unwinding(tmp_path: Path):
     current = wait_for(worker, task["id"])
     assert current["state"] == "done", current
     assert current["cursor"] == 6
+
+
+def test_strict_index_summary_is_the_folded_deliverable(tmp_path: Path):
+    worker, db, paths = make_env(tmp_path)
+    settings = worker.settings_store.load()
+    topics = ["Alpha", "Beta", "Gamma", "Delta", "Epsilon"]
+    task = ResponseTask(
+        id="task-strict-1",
+        conversation_id="chat-strict",
+        instruction="Classify every page by topic",
+        topics=topics,
+        total_units=24,
+    )
+    assert task.strict
+    # Raw per-segment output: duplicate pages, unsorted tails, repeated lines.
+    worker._append_chunk(task, 0, 8, 1, 8, "Alpha: 3, 1, 2\nBeta: 2, 2\n")
+    worker._append_chunk(task, 8, 16, 9, 16, "Alpha: 5, 5, 1\nGamma: 4, 9, 4\n")
+    worker._append_chunk(task, 16, 24, 17, 24, "Delta: 20\nEpsilon: 24, 20\n")
+
+    summary_id = worker._present_strict(task, settings)
+    assert summary_id
+    summary = store.get_summary(db, summary_id)
+    assert summary is not None
+    body = summary["body"]
+    index = body.split("## Index", 1)[1]
+    assert "Alpha: 1, 2, 3, 5\n" in index
+    assert "Beta: 2\n" in index
+    assert "Gamma: 4, 9\n" in index
+    assert "Delta: 20\n" in index
+    assert "Epsilon: 20, 24\n" in index
+    # The stored draft is already folded: no duplicate page numbers survive.
+    assert "235, 235" not in body
+    assert "Beta: 2, 2" not in index
+
+    path = paths.artifact_dir / "tasks" / f"task-{task.id}.md"
+    assert path.read_text(encoding="utf-8").startswith("Alpha: 1, 2, 3, 5\n")
+
+    # `draft()` is what a follow-up reads. It must re-fold the stored chunks
+    # rather than replay the raw, duplicated per-segment output.
+    with db.write() as c:
+        c.execute(
+            """INSERT INTO response_tasks(id, conversation_id, title, instruction,
+                   topics, document_ids, units, model, cursor, total_units, state,
+                   created_at, updated_at)
+               VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (
+                task.id,
+                task.conversation_id,
+                "Strict index",
+                task.instruction,
+                json.dumps(topics),
+                "[]",
+                "[]",
+                "",
+                24,
+                24,
+                "done",
+                1,
+                1,
+            ),
+        )
+    draft = worker.draft(task.id)
+    assert draft is not None
+    assert draft["text"] == (
+        "Alpha: 1, 2, 3, 5\nBeta: 2\nGamma: 4, 9\nDelta: 20\nEpsilon: 20, 24"
+    )
 
 
 def test_pause_stops_the_run_and_resume_appends(tmp_path: Path):

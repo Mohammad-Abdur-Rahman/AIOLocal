@@ -53,7 +53,7 @@ class MCPClient:
         self.server_info: dict = {}
 
     # ------------------------------------------------------------------ process
-    def start(self, timeout: float = 90.0) -> dict:
+    def start(self, timeout: float = 180.0) -> dict:
         if self.running():
             return {"ok": True, "already_running": True}
         env = dict(os.environ)
@@ -152,7 +152,7 @@ class MCPClient:
     def _notify(self, method: str, params: dict) -> None:
         self._write({"jsonrpc": "2.0", "method": method, "params": params})
 
-    def _request(self, method: str, params: dict, timeout: float = 90.0) -> object:
+    def _request(self, method: str, params: dict, timeout: float = 180.0) -> object:
         with self._lock:
             request_id = self._next_id
             self._next_id += 1
@@ -162,7 +162,11 @@ class MCPClient:
         try:
             self._write({"jsonrpc": "2.0", "id": request_id, "method": method, "params": params})
             if not event.wait(timeout):
-                raise MCPError(f"REA did not answer {method} within {int(timeout)}s")
+                tail = " | ".join(self._stderr_tail[-4:])[:600]
+                detail = f"; stderr: {tail}" if tail else ""
+                raise MCPError(
+                    f"REA did not answer {method} within {int(timeout)}s{detail}"
+                )
             if "error" in slot:
                 raise MCPError(str(slot["error"]))
             return slot.get("result")
@@ -285,6 +289,94 @@ def portable_node(tools_dir) -> Path | None:
     return None
 
 
+def _package_meta(directory: Path) -> dict:
+    try:
+        import json as _json
+
+        data = _json.loads((directory / "package.json").read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _rea_package_candidates(tools_dir) -> list[Path]:
+    """Every place an already-installed ``rea-agents`` package may live.
+
+    The npx cache is the common one: the first launch installs REA there, and
+    running its entry script directly avoids both the slow ``npx`` shim and the
+    shim's habit of picking an unsupported system Node.
+    """
+    roots: list[Path] = []
+    if tools_dir:
+        base = Path(tools_dir)
+        roots += [
+            base / "rea" / "node_modules" / "rea-agents",
+            base / "node_modules" / "rea-agents",
+            base / "rea",
+        ]
+    roots.append(Path.cwd() / "node_modules" / "rea-agents")
+    for env_name in ("LOCALAPPDATA", "APPDATA"):
+        value = os.environ.get(env_name)
+        if value:
+            roots.append(Path(value) / "npm-cache" / "_npx")
+    roots.append(Path.home() / ".npm" / "_npx")
+
+    found: list[Path] = []
+    for root in roots:
+        try:
+            if root.name == "rea-agents":
+                if (root / "package.json").is_file():
+                    found.append(root)
+            elif root.name == "_npx":
+                if root.is_dir():
+                    found.extend(sorted(root.glob("*/node_modules/rea-agents")))
+            elif root.is_dir():
+                found.extend(sorted(root.glob("node_modules/rea-agents")))
+        except OSError:
+            continue
+
+    unique: list[Path] = []
+    seen: set[str] = set()
+    for package in found:
+        try:
+            key = str(package.resolve())
+        except OSError:
+            key = str(package)
+        if key not in seen:
+            seen.add(key)
+            unique.append(package)
+    return unique
+
+
+def resolve_rea_package(tools_dir, version: str = "") -> Path | None:
+    """Find a usable installed REA package, optionally a specific version."""
+    wanted = str(version or "").strip().lstrip("v")
+    best_key: tuple[int, ...] | None = None
+    best: Path | None = None
+    for package in _rea_package_candidates(tools_dir):
+        meta = _package_meta(package)
+        if str(meta.get("name") or "") != "rea-agents":
+            continue
+        if not (package / "scripts" / "rea.mjs").is_file():
+            continue
+        got = str(meta.get("version") or "")
+        if wanted and wanted not in ("latest", "*") and got != wanted:
+            continue
+        key = tuple(int(part) for part in re.findall(r"\d+", got)) or (0,)
+        if best is None or key > (best_key or (0,)):
+            best, best_key = package, key
+    return best
+
+
+def _rea_direct_command(settings, tools_dir) -> list[str] | None:
+    """Launch the installed REA entry script with the app's own Node."""
+    package = resolve_rea_package(tools_dir, getattr(settings, "rea_version", ""))
+    node = portable_node(tools_dir)
+    if package is None or node is None:
+        return None
+    return [str(node), str(package / "scripts" / "rea.mjs"), "mcp"]
+
+
 def npx_prefix(tools_dir) -> list[str]:
     """Build a command that runs npx without touching a system Node.
 
@@ -319,11 +411,20 @@ def npx_prefix(tools_dir) -> list[str]:
 
 
 def rea_command(settings, tools_dir) -> tuple[list[str], str]:
-    """The command that starts REA's MCP server, and a printable version."""
+    """The command that starts REA's MCP server, and a printable version.
+
+    An installed package is launched directly with the portable Node. That is
+    faster than ``npx`` on every start and, more importantly, it never lets the
+    npm shim pick a system Node that REA rejects. ``npx`` remains the fallback
+    for a first run that has not been installed yet.
+    """
     custom = (settings.rea_command or "").strip()
     if custom:
         parts = shlex.split(custom, posix=os.name != "nt")
         return [p.strip('"') for p in parts], custom
+    direct = _rea_direct_command(settings, tools_dir)
+    if direct:
+        return direct, "rea-agents (installed package, bundled Node)"
     target = "rea-agents"
     if settings.rea_version.strip():
         version = settings.rea_version.strip()
@@ -331,11 +432,18 @@ def rea_command(settings, tools_dir) -> tuple[list[str], str]:
             raise MCPError("the REA version looks invalid")
         target = f"rea-agents@{version}"
     prefix = npx_prefix(tools_dir)
-    return [*prefix, "-y", target, "mcp"], f"npx -y {target} mcp"
+    return [*prefix, "-y", "--prefer-offline", target, "mcp"], f"npx -y {target} mcp"
 
 
-def rea_environment(settings, families: list[str] | None = None) -> dict[str, str]:
-    """Environment REA needs: where Ghidra lives, and which tool families to load."""
+def rea_environment(
+    settings, families: list[str] | None = None, tools_dir=None
+) -> dict[str, str]:
+    """Environment REA needs: where Ghidra lives, and which tool families to load.
+
+    ``tools_dir`` is optional for callers that only want the Ghidra/family
+    variables, but passing it also puts the app's Node first on PATH so any
+    helper process REA spawns uses the supported runtime.
+    """
     env: dict[str, str] = {}
     ghidra = (settings.ghidra_path or "").strip().strip('"')
     if ghidra:
@@ -350,6 +458,10 @@ def rea_environment(settings, families: list[str] | None = None) -> dict[str, st
         ]
     if chosen:
         env["REA_MCP_TOOL_FAMILIES"] = ",".join(chosen)
+    node = portable_node(tools_dir) if tools_dir is not None else None
+    if node is not None:
+        current = os.environ.get("PATH") or ""
+        env["PATH"] = str(node.parent) + (os.pathsep + current if current else "")
     return env
 
 
@@ -368,7 +480,7 @@ def mcp_server_spec(settings, tools_dir, families: list[str] | None = None) -> d
     return {
         "type": "local",
         "command": command,
-        "environment": rea_environment(settings, families),
+        "environment": rea_environment(settings, families, tools_dir),
     }
 
 
@@ -400,7 +512,9 @@ class ReverseEngineering:
         return rea_command(self.settings_store.load(), getattr(self.paths, "tools_dir", None))
 
     def _env(self) -> dict:
-        return rea_environment(self.settings_store.load())
+        return rea_environment(
+            self.settings_store.load(), None, getattr(self.paths, "tools_dir", None)
+        )
 
     def status(self) -> dict:
         settings = self.settings_store.load()
@@ -448,7 +562,7 @@ class ReverseEngineering:
             command, display = self._command()
             client = MCPClient(command, env=self._env())
             try:
-                result = client.start()
+                result = client.start(timeout=240.0)
             except Exception as exc:
                 client.stop()
                 self._last_error = f"{type(exc).__name__}: {exc}"[:800]

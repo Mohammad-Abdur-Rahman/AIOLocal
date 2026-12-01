@@ -289,6 +289,17 @@ class CodeWorkspace:
         # Never let a child inherit Python paths from the frozen app.
         for key in ("PYTHONPATH", "PYTHONHOME", "VIRTUAL_ENV"):
             env.pop(key, None)
+        # Put the app's supported Node first on PATH. MCP servers and tools
+        # OpenCode spawns then use it instead of an incompatible system Node.
+        try:
+            from .reverse import portable_node
+
+            node = portable_node(getattr(self.paths, "tools_dir", None))
+            if node is not None:
+                current = env.get("PATH") or ""
+                env["PATH"] = str(node.parent) + (os.pathsep + current if current else "")
+        except Exception:
+            pass
         return env
 
     def _server_password(self) -> str:
@@ -513,16 +524,13 @@ class CodeWorkspace:
     ) -> dict:
         """Run one turn through OpenCode's agent loop and return its answer.
 
-        This is the unified turn: AIO owns memory and the checklist, OpenCode
-        owns the tools. The caller sends the assembled prompt, OpenCode executes
-        every tool call (file edits, REA over MCP, web search through the AIO
-        plugin), and the finished text comes back to be archived in AIO's
-        conversation history.
+        This belongs to the separate Code surface, not to normal chat. AIO owns
+        memory and the checklist; OpenCode owns the tools. It is kept as a small
+        authenticated client for the Code view and future integrations; chat no
+        longer calls it, so an OpenCode reply can never appear in a normal chat.
 
         Non-streaming by design: OpenCode's HTTP API reports the finished
-        transcript, and replaying that as SSE is cheap. A per-conversation
-        session keeps tool permissions and OpenCode's own context aligned with
-        the AIO chat rather than with the Code view.
+        transcript, and replaying that as SSE is cheap.
         """
         if not self.running() or not self._port:
             raise ValueError("OpenCode is not running")

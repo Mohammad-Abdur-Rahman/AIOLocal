@@ -27,8 +27,10 @@ def test_patterns_map_tool_names_to_groups():
     assert tools.group_for("docs_search") == "search"
     assert tools.group_for("rea_decompile") == "rea"
     assert tools.group_for("document_read") == "documents"
-    assert tools.group_for("generate_image") == "images"
-    assert tools.group_for("generate_video") == "images"
+    # Image generation is not in the checklist: OpenCode's model cannot produce
+    # images, so the group would only promise something the surface cannot do.
+    assert tools.group_for("generate_image") == ""
+    assert tools.group_for("generate_video") == ""
     assert tools.group_for("no_such_tool") == ""
 
 

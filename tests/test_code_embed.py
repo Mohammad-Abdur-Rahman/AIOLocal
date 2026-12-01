@@ -76,6 +76,42 @@ def test_provider_config_points_at_the_app_gateway(tmp_path: Path):
     assert "http://127.0.0.1:8000" not in text
 
 
+def test_mcp_config_is_flat_for_opencode_2_2(tmp_path: Path, monkeypatch):
+    """OpenCode 2.2.x reads MCP servers from a flat ``mcp`` map."""
+    paths = Paths.create(tmp_path / "data")
+    store = SettingsStore(paths)
+    store.save(Settings())
+    workspace = CodeWorkspace(paths, store, base_url="http://127.0.0.1:7317")
+    monkeypatch.setattr(workspace, "version", lambda: "2.2.5")
+    monkeypatch.setattr(
+        "aiolocal.reverse.mcp_server_spec",
+        lambda *args, **kwargs: {"type": "local", "command": ["node", "rea.mjs", "mcp"]},
+    )
+
+    config = workspace._mcp_config(store.load())
+
+    assert "rea" in config
+    assert "servers" not in config
+
+
+def test_mcp_config_is_nested_for_opencode_2_4(tmp_path: Path, monkeypatch):
+    """OpenCode 2.4 moved MCP servers under ``mcp.servers``."""
+    paths = Paths.create(tmp_path / "data")
+    store = SettingsStore(paths)
+    store.save(Settings())
+    workspace = CodeWorkspace(paths, store, base_url="http://127.0.0.1:7317")
+    monkeypatch.setattr(workspace, "version", lambda: "2.4.1")
+    monkeypatch.setattr(
+        "aiolocal.reverse.mcp_server_spec",
+        lambda *args, **kwargs: {"type": "local", "command": ["node", "rea.mjs", "mcp"]},
+    )
+
+    config = workspace._mcp_config(store.load())
+
+    assert config["servers"]["rea"]["type"] == "local"
+    assert "rea" not in config
+
+
 def test_config_installs_the_checklist_plugin_with_loopback_options(tmp_path: Path):
     paths = Paths.create(tmp_path / "data")
     store = SettingsStore(paths)

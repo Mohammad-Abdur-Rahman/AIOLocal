@@ -466,7 +466,10 @@ def rea_environment(
 
 
 def mcp_server_spec(settings, tools_dir, families: list[str] | None = None) -> dict | None:
-    """OpenCode's ``mcp.servers.rea`` entry, or ``None`` when REA cannot start.
+    """OpenCode's ``mcp`` entry for REA, or ``None`` when REA cannot start.
+
+    The caller decides whether to nest this under ``servers``: OpenCode 2.2.x
+    expects a flat map, 2.4 expects ``mcp.servers``.
 
     Returning ``None`` matters: writing a server OpenCode cannot spawn would
     leave a red MCP status in its UI for a feature the user never installed.

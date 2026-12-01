@@ -37,9 +37,14 @@ of being started a second time.
 - **REA starts in about a second.** An installed `rea-agents` package is now
   launched directly with the app's portable Node instead of through `npx`. The
   npx shim was selecting the unsupported system Node (26.7.0) and a first-run
-  install could exceed the old 90-second initialize timeout. OpenCode's
-  `mcp.servers.rea` entry uses the same direct command and gets the portable
-  Node first on `PATH`; the initialize timeout is 240 seconds for the fallback.
+  install could exceed the old 90-second initialize timeout. OpenCode's REA
+  entry uses the same direct command and gets the portable Node first on
+  `PATH`; the initialize timeout is 240 seconds for the fallback.
+- **OpenCode 2.2 actually receives the REA server.** The generated
+  `opencode.json` nested REA under `mcp.servers`, a 2.4 shape that 2.2.5
+  silently ignores, so the Code view started with no MCP tools. The config now
+  follows the installed binary: flat `mcp.rea` for 2.2.x and
+  `mcp.servers.rea` for 2.4+.
 - **A finished task is served, not re-run.** A follow-up such as "check your
   memory, you already made a draft" or "give me the final list" now returns the
   saved folded result for the same documents and topics. Duplicate long tasks are

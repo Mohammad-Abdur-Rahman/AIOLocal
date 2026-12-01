@@ -115,6 +115,25 @@ def _unreachable(ctx: AppContext, exc: BaseException) -> str:
     )
 
 
+def _model_server_error(ctx: AppContext, exc: BaseException) -> str:
+    """Translate a transport failure into advice that matches what happened.
+
+    A read timeout is not an unreachable server: OVMS accepted the connection
+    and then stayed silent past the read timeout, usually because it is still
+    loading or compiling the model. Reporting that as "cannot reach ... start
+    OVMS" sends the user down the wrong path, so the two cases get their own
+    message. The exception itself only ever reaches the log.
+    """
+    if isinstance(exc, httpx.TimeoutException):
+        safe_failure(exc, "waiting for the local model server", "timeout")
+        return (
+            "The local model server did not answer in time. It may still be loading "
+            "the model, so wait a moment and try again; if it keeps happening, pick "
+            "a smaller model or a shorter conversation in the Chat dropdown."
+        )
+    return _unreachable(ctx, exc)
+
+
 def _memory_headers(plan: dict) -> dict[str, str]:
     """Count what actually entered the prompt, split by memory kind.
 
@@ -1257,7 +1276,7 @@ async def chat_completions(request: Request):
         except httpx.HTTPError as exc:
             return _error(
                 503,
-                _unreachable(ctx, exc),
+                _model_server_error(ctx, exc),
                 "upstream_unavailable",
                 "upstream_error",
             )
@@ -1280,7 +1299,7 @@ async def chat_completions(request: Request):
         except httpx.HTTPError as exc:
             return _error(
                 503,
-                _unreachable(ctx, exc),
+                _model_server_error(ctx, exc),
                 "upstream_unavailable",
                 "upstream_error",
             )
@@ -1422,7 +1441,7 @@ async def _passthrough(ctx: AppContext, body: dict):
         except UpstreamError as exc:
             return _error(502, _upstream_message(exc, str(payload.get("model") or "")), "upstream_error", "upstream_error")
         except httpx.HTTPError as exc:
-            return _error(503, _unreachable(ctx, exc), "upstream_unavailable", "upstream_error")
+            return _error(503, _model_server_error(ctx, exc), "upstream_unavailable", "upstream_error")
 
         async def relay() -> AsyncIterator[bytes]:
             try:
@@ -1438,7 +1457,7 @@ async def _passthrough(ctx: AppContext, body: dict):
     except UpstreamError as exc:
         return _error(502, _upstream_message(exc, str(payload.get("model") or "")), "upstream_error", "upstream_error")
     except httpx.HTTPError as exc:
-        return _error(503, _unreachable(ctx, exc), "upstream_unavailable", "upstream_error")
+        return _error(503, _model_server_error(ctx, exc), "upstream_unavailable", "upstream_error")
 
 
 @router.get("/v1/models")

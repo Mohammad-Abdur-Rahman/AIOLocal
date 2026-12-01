@@ -3,8 +3,11 @@ from __future__ import annotations
 import time
 import types
 
+import httpx
+
 from aiolocal.gateway import (
     _extract_topics,
+    _model_server_error,
     _unreachable,
     _upstream_message,
     classify,
@@ -79,6 +82,31 @@ def test_unreachable_message_hides_the_exception():
 
     assert "secret" not in message
     assert "127.0.0.1:8000" in message
+
+
+def test_read_timeout_is_not_reported_as_unreachable():
+    # OVMS accepted the connection and then went quiet; telling the user to
+    # "start OVMS" would be wrong, so the timeout gets its own wording.
+    ctx = types.SimpleNamespace(
+        settings=types.SimpleNamespace(upstream_base_url="http://127.0.0.1:8000/v3")
+    )
+    exc = httpx.ReadTimeout("timed out")
+
+    message = _model_server_error(ctx, exc)
+
+    assert "did not answer in time" in message
+    assert "Cannot reach" not in message
+
+
+def test_connect_error_is_still_reported_as_unreachable():
+    ctx = types.SimpleNamespace(
+        settings=types.SimpleNamespace(upstream_base_url="http://127.0.0.1:8000/v3")
+    )
+    exc = httpx.ConnectError("connection refused")
+
+    message = _model_server_error(ctx, exc)
+
+    assert "Cannot reach" in message
 
 
 def test_topic_list_is_extracted_from_bullets_and_numbers():

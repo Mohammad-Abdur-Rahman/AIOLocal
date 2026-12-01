@@ -45,6 +45,12 @@ of being started a second time.
   silently ignores, so the Code view started with no MCP tools. The config now
   follows the installed binary: flat `mcp.rea` for 2.2.x and
   `mcp.servers.rea` for 2.4+.
+- **A slow model server is no longer called unreachable.** A read timeout while
+  waiting for OVMS (it accepted the connection and stayed silent) was reported
+  as "cannot reach the local model server / start OVMS", which points at the
+  wrong problem. A timeout now says the server did not answer in time and
+  suggests waiting or choosing a smaller model; only a real connection failure
+  keeps the unreachable wording.
 - **A finished task is served, not re-run.** A follow-up such as "check your
   memory, you already made a draft" or "give me the final list" now returns the
   saved folded result for the same documents and topics. Duplicate long tasks are

@@ -14,6 +14,8 @@
     conversations: [],
     conversationId: null,
     streaming: false,
+    pinned: true,
+    replyTo: null,
     controller: null,
     chatImage: null,
     chatDocJob: null,
@@ -377,6 +379,8 @@
   function clearMessages() {
     const box = $("#messages");
     box.innerHTML = "";
+    state.pinned = true;
+    showJump(false);
   }
 
   function showEmptyChat() {
@@ -404,15 +408,76 @@
         <div class="msg-role">${isUser ? "You" : "AIO Local"}</div>
         <div class="msg-content"></div>
         <div class="msg-meta"></div>
+      </div>
+      <div class="msg-actions">
+        <button type="button" class="iconbtn" data-copy title="Copy message" aria-label="Copy message">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="11" height="11" rx="2"></rect><path d="M5 15V6a2 2 0 0 1 2-2h9"></path></svg>
+        </button>
+        <button type="button" class="iconbtn" data-reply title="Reply" aria-label="Reply">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M9 14 4 9l5-5"></path><path d="M4 9h9a7 7 0 0 1 7 7v2"></path></svg>
+        </button>
       </div>`;
     $(".msg-content", wrap).innerHTML = isUser ? `<p>${escapeHtml(content).replace(/\n/g, "<br>")}</p>` : renderMarkdown(content);
     if (!isUser) typesetMath($(".msg-content", wrap));
     return wrap;
   }
 
-  function scrollMessages() {
+  function nearBottom(box, slack = 96) {
+    return box.scrollHeight - box.scrollTop - box.clientHeight <= slack;
+  }
+
+  function showJump(show) {
+    const el = $("#jump-latest");
+    if (el) el.classList.toggle("hidden", !show);
+  }
+
+  function scrollMessages(force = false) {
     const box = $("#messages");
-    box.scrollTop = box.scrollHeight;
+    if (!box) return;
+    if (force || state.pinned) {
+      if (force) state.pinned = true;
+      box.scrollTop = box.scrollHeight;
+      showJump(false);
+    }
+  }
+
+  function beginStreaming(el) {
+    const content = $(".msg-content", el);
+    content.classList.add("streaming");
+    content.innerHTML = '<span class="typing"><span></span><span></span><span></span></span>';
+    return { content, node: null };
+  }
+
+  function appendStream(stream, delta) {
+    if (!stream.node) {
+      stream.content.innerHTML = "";
+      stream.node = document.createTextNode("");
+      stream.content.appendChild(stream.node);
+    }
+    stream.node.appendData(delta);
+    scrollMessages();
+  }
+
+  function startReply(msgEl) {
+    if (!msgEl) return;
+    const content = $(".msg-content", msgEl);
+    const text = (content ? content.innerText : "").trim();
+    state.replyTo = text;
+    const chip = $("#composer-reply");
+    const who = msgEl.classList.contains("user") ? "your message" : "the assistant";
+    chip.innerHTML =
+      `<span class="muted small">Replying to ${who}:</span> ` +
+      `<span class="reply-quote">${escapeHtml(text.slice(0, 160))}${text.length > 160 ? "…" : ""}</span>` +
+      `<span class="grow"></span>` +
+      `<button type="button" class="iconbtn" data-reply-clear title="Cancel reply" aria-label="Cancel reply">×</button>`;
+    chip.classList.remove("hidden");
+    $("#prompt").focus();
+  }
+
+  function clearReply() {
+    state.replyTo = null;
+    const chip = $("#composer-reply");
+    if (chip) { chip.classList.add("hidden"); chip.innerHTML = ""; }
   }
 
   function appendMessage(role, content) {
@@ -420,12 +485,13 @@
     if (empty) empty.remove();
     const el = messageElement(role, content);
     $("#messages").appendChild(el);
-    scrollMessages();
+    scrollMessages(true);
     return el;
   }
 
   function setAssistantContent(el, text, withMath = true) {
     const content = $(".msg-content", el);
+    content.classList.remove("streaming");
     content.innerHTML = renderMarkdown(text);
     if (withMath) typesetMath(content);
     scrollMessages();
@@ -633,6 +699,9 @@
     const image = state.chatImage;
     const text = promptEl.value.trim() || (image ? "Describe this image." : "");
     if (!text || state.streaming) return;
+    const outgoing = state.replyTo
+      ? state.replyTo.split("\n").map((line) => "> " + line).join("\n") + "\n\n" + text
+      : text;
     if (image && !currentModelSupportsVision()) {
       toast("Choose a vision model such as Qwen3-VL 4B in Models, then attach the image.", true);
       return;
@@ -657,12 +726,12 @@
       $(".msg-content", userEl).prepend(thumb);
     }
     clearChatImage();
+    clearReply();
     promptEl.value = "";
     autoGrow(promptEl);
 
     const assistant = appendMessage("assistant", "");
-    const contentEl = $(".msg-content", assistant);
-    contentEl.innerHTML = '<span class="typing"><span></span><span></span><span></span></span>';
+    const stream = beginStreaming(assistant);
     const metaEl = $(".msg-meta", assistant);
 
     state.streaming = true;
@@ -677,10 +746,10 @@
         role: "user",
         content: image
           ? [
-              { type: "text", text },
+              { type: "text", text: outgoing },
               { type: "image_url", image_url: { url: image.dataUrl } },
             ]
-          : text,
+          : outgoing,
       }],
       stream: true,
     };
@@ -743,7 +812,7 @@
             const delta = choice.delta || {};
             if (delta.content) {
               answer += delta.content;
-              setAssistantContent(assistant, answer, false);
+              appendStream(stream, delta.content);
             }
           } catch { /* ignore malformed frame */ }
         }
@@ -3266,6 +3335,24 @@
       if (state.controller) state.controller.abort();
     });
 
+    $("#sidebar-toggle").addEventListener("click", () => {
+      $(".app").classList.toggle("sidebar-collapsed");
+    });
+    $("#composer-tools-toggle").addEventListener("click", () => {
+      const panel = $("#composer-tools");
+      const shown = panel.classList.toggle("hidden");
+      $("#composer-tools-toggle").classList.toggle("active", !shown);
+    });
+    $("#composer-reply").addEventListener("click", (event) => {
+      if (event.target.closest("[data-reply-clear]")) clearReply();
+    });
+    $("#jump-latest").addEventListener("click", () => scrollMessages(true));
+    $("#messages").addEventListener("scroll", () => {
+      const box = $("#messages");
+      state.pinned = nearBottom(box);
+      showJump(!state.pinned);
+    });
+
     $("#messages").addEventListener("click", (event) => {
       const suggest = event.target.closest("[data-suggest]");
       if (suggest) {
@@ -3276,6 +3363,23 @@
       }
       const inspect = event.target.closest("[data-inspect]");
       if (inspect) openInspector(inspect.dataset.inspect);
+      const copy = event.target.closest("[data-copy]");
+      if (copy) {
+        const msg = copy.closest(".msg");
+        const content = msg ? $(".msg-content", msg) : null;
+        const value = content ? content.innerText : "";
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          navigator.clipboard.writeText(value).then(
+            () => toast("Copied."),
+            () => toast("Could not copy.", true)
+          );
+        }
+        return;
+      }
+      const reply = event.target.closest("[data-reply]");
+      if (reply) {
+        startReply(reply.closest(".msg"));
+      }
     });
 
     $("#img-generate").addEventListener("click", generateImage);

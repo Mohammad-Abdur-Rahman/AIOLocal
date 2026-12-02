@@ -1,0 +1,209 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>AIO Local — UI preview</title>
+  <link rel="stylesheet" href="styles.css">
+  <style>
+    /* Only the preview's own scaffolding; everything else uses the real styles.css. */
+    .preview-main { display: flex; flex-direction: column; gap: 16px; }
+    .demo-row { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
+    .swatches { display: flex; gap: 8px; flex-wrap: wrap; }
+    .swatch { width: 66px; height: 44px; border-radius: 8px; border: 1px solid var(--border-base); display: grid; place-items: center; font-size: 9.5px; color: #000; }
+    .ctx-demo { position: relative; height: 220px; border: 1px dashed var(--border-strong); border-radius: 10px; }
+  </style>
+</head>
+<body>
+<div class="app">
+  <aside class="sidebar">
+    <div class="brand">
+      <div class="brand-mark">AI</div>
+      <div><div class="brand-name">AIO Local</div><div class="brand-sub">private · on-device</div></div>
+    </div>
+    <nav class="nav">
+      <button class="nav-item active"><span class="nav-ico">◈</span> Chat</button>
+      <button class="nav-item"><span class="nav-ico">▧</span> Images</button>
+      <button class="nav-item"><span class="nav-ico">◍</span> Memory</button>
+      <button class="nav-item"><span class="nav-ico">▤</span> Models</button>
+    </nav>
+    <div class="nav-section">Workspace</div>
+    <nav class="nav">
+      <button class="nav-item"><span class="nav-ico">▦</span> Knowledge</button>
+      <button class="nav-item"><span class="nav-ico">⌘</span> Code</button>
+      <button class="nav-item"><span class="nav-ico">◎</span> Reverse engineering</button>
+      <button class="nav-item"><span class="nav-ico">✦</span> GIMP dock</button>
+    </nav>
+    <div class="nav-section">System</div>
+    <nav class="nav">
+      <button class="nav-item"><span class="nav-ico">▣</span> Setup</button>
+      <button class="nav-item"><span class="nav-ico">⚙</span> Settings</button>
+    </nav>
+    <div class="sidebar-foot">
+      <div class="pill online"><span class="dot"></span> upstream online</div>
+      <div class="muted small">Everything stays on this PC.</div>
+    </div>
+  </aside>
+
+  <main class="main preview-main">
+    <header class="topbar">
+      <div>
+        <h1>UI preview</h1>
+        <p class="muted">OpenCode “oc-2” dark tokens applied to AIO Local. Every control is a real element.</p>
+      </div>
+      <div class="topbar-right">
+        <span class="pill warn">setup</span>
+        <span class="pill">qwen3.5-9b</span>
+        <span class="pill online"><span class="dot"></span> memory on</span>
+      </div>
+    </header>
+
+    <div class="card">
+      <h2>Tokens</h2>
+      <div class="swatches">
+        <div class="swatch" style="background:var(--bg-base);color:var(--text-base)">bg</div>
+        <div class="swatch" style="background:var(--bg-layer-1);color:var(--text-base)">layer1</div>
+        <div class="swatch" style="background:var(--bg-layer-2);color:var(--text-base)">layer2</div>
+        <div class="swatch" style="background:var(--primary);color:#241408">primary</div>
+        <div class="swatch" style="background:var(--success);color:#04210a">success</div>
+        <div class="swatch" style="background:var(--warning);color:#241f04">warning</div>
+        <div class="swatch" style="background:var(--error);color:#2a0a05">error</div>
+        <div class="swatch" style="background:var(--info);color:#220a24">info</div>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>Buttons</h2>
+      <div class="demo-row">
+        <button class="btn primary">Primary</button>
+        <button class="btn">Default</button>
+        <button class="btn ghost">Ghost</button>
+        <button class="btn ghost small">Small ghost</button>
+        <button class="btn danger">Delete</button>
+        <button class="btn" disabled>Disabled</button>
+      </div>
+      <div class="demo-row" style="margin-top:10px">
+        <div class="segmented">
+          <button aria-pressed="true">Chat</button>
+          <button>Code</button>
+          <button>REA</button>
+        </div>
+        <div class="menu-anchor">
+          <button class="btn" data-menu-toggle>Model ▾</button>
+          <div class="menu-panel" data-menu hidden>
+            <div class="menu-label">Choose a model</div>
+            <button class="menu-item" data-active="true">qwen3.5-9b <span class="kbd">1</span></button>
+            <button class="menu-item">qwen3-4b</button>
+            <button class="menu-item">qwen3-vl-4b <span class="kbd">vision</span></button>
+            <div class="menu-sep"></div>
+            <button class="menu-item danger">Delete chat</button>
+          </div>
+        </div>
+        <label class="switch"><input type="checkbox" checked><span class="track"></span><span class="thumb"></span></label>
+        <label class="check"><input type="checkbox" checked> Web search</label>
+        <label class="check"><input type="checkbox"> Follow logs</label>
+        <span data-tip="This is a tooltip">Hover me</span>
+      </div>
+    </div>
+
+    <div class="grid two">
+      <div class="card">
+        <h2>Form controls</h2>
+        <label>Upstream URL<input type="url" value="http://127.0.0.1:8000"></label>
+        <label>Chat model<select><option>qwen3.5-9b</option><option>qwen3-4b</option></select></label>
+        <label>Prompt<textarea rows="2" placeholder="Message your local model..."></textarea></label>
+        <div class="tabs" style="margin-top:12px">
+          <button class="tab" aria-selected="true">General</button>
+          <button class="tab">Documents</button>
+          <button class="tab">Code</button>
+        </div>
+        <div class="progress"><i style="width:62%"></i></div>
+      </div>
+
+      <div class="card">
+        <h2>Session tools</h2>
+        <p class="muted small">Checkboxes enable/disable tool groups. Shift-click hides entirely.</p>
+        <div class="tools-list">
+          <label class="tool-row"><input type="checkbox" checked><span class="tool-copy"><strong>Coding tools</strong><span class="muted small">read, edit, shell, subagent…</span></span></label>
+          <label class="tool-row"><input type="checkbox"><span class="tool-copy"><strong>Web search</strong><span class="muted small">per-message search</span></span></label>
+          <label class="tool-row"><input type="checkbox" checked><span class="tool-copy"><strong>Reverse engineering (REA)</strong><span class="muted small">274 tools · read-only by default</span></span></label>
+        </div>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>Chat</h2>
+      <div class="messages" style="max-height:none">
+        <div class="msg user">
+          <div class="msg-avatar">You</div>
+          <div class="msg-body">
+            <div class="msg-role">You</div>
+            <div class="msg-content"><p>Find what this binary does with the network.</p></div>
+          </div>
+        </div>
+        <div class="msg assistant">
+          <div class="msg-avatar">AI</div>
+          <div class="msg-body">
+            <div class="msg-role">Assistant</div>
+            <div class="msg-content"><p>I'll open the sample and inspect its imports. Using <code>rea_open_binary</code> then filtering for socket calls.</p></div>
+            <div class="msg-meta"><span class="badge">3 tools</span><span class="badge button">copy</span><span class="muted small">812 tokens</span></div>
+          </div>
+        </div>
+      </div>
+      <div class="composer" style="margin-top:12px">
+        <textarea rows="2" placeholder="Message your local model..."></textarea>
+        <div class="composer-row">
+          <button class="btn ghost small">Attach image</button>
+          <button class="btn ghost small">Add document</button>
+          <label class="check inline-check"><input type="checkbox"> Web search</label>
+          <span class="grow"></span>
+          <button class="btn primary">Send</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>Right-click menu (on any item)</h2>
+      <div class="ctx-demo" id="ctx-demo"><p class="muted" style="padding:14px">Right-click anywhere in this box.</p></div>
+    </div>
+  </main>
+</div>
+
+<div id="toast" class="toast show">Saved — this is a toast.</div>
+
+<div class="ctx-menu" id="ctx-static" style="left:400px;top:180px">
+  <button class="menu-item">Open</button>
+  <button class="menu-item">Rename</button>
+  <button class="menu-item">Duplicate</button>
+  <div class="menu-sep"></div>
+  <button class="menu-item danger">Delete</button>
+</div>
+
+<script>
+  // Minimal demo behaviour for the preview only (the real app gets a separate enhance.js).
+  document.querySelectorAll('[data-menu-toggle]').forEach(function (btn) {
+    btn.addEventListener('click', function (e) {
+      e.stopPropagation();
+      var panel = btn.parentElement.querySelector('[data-menu]');
+      panel.hidden = !panel.hidden;
+    });
+  });
+  document.addEventListener('click', function () {
+    document.querySelectorAll('[data-menu]').forEach(function (p) { p.hidden = true; });
+  });
+  var demo = document.getElementById('ctx-demo');
+  var staticMenu = document.getElementById('ctx-static');
+  staticMenu.style.display = 'none';
+  demo.addEventListener('contextmenu', function (e) {
+    e.preventDefault();
+    var m = staticMenu.cloneNode(true);
+    m.id = '';
+    m.style.display = 'block';
+    m.style.left = e.clientX + 'px';
+    m.style.top = e.clientY + 'px';
+    document.body.appendChild(m);
+    setTimeout(function () { document.addEventListener('click', function close() { m.remove(); document.removeEventListener('click', close); }); }, 0);
+  });
+</script>
+</body>
+</html>

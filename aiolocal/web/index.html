@@ -55,7 +55,8 @@
 
   <main class="main">
     <header class="topbar">
-      <div>
+      <button id="sidebar-toggle" class="iconbtn" type="button" title="Toggle sidebar" aria-label="Toggle sidebar">☰</button>
+      <div class="topbar-title">
         <h1 id="view-title">Chat</h1>
         <p id="view-sub" class="muted">Memory-first conversation with your local model.</p>
       </div>
@@ -130,10 +131,11 @@
             <button type="button" id="chat-task-cancel" class="btn ghost small hidden">Cancel</button>
             <button type="button" id="chat-task-open" class="btn ghost small hidden">Open draft</button>
           </div>
+          <div id="composer-reply" class="reply-chip hidden"></div>
           <textarea id="prompt" rows="3" placeholder="Message your local model…" autocomplete="off"></textarea>
           <input id="chat-image-input" type="file" accept="image/png,image/jpeg,image/webp,image/gif" class="hidden">
           <input id="chat-document-input" type="file" accept="application/pdf,.pdf" class="hidden">
-          <div class="composer-row">
+          <div id="composer-tools" class="composer-tools hidden">
             <button type="button" id="chat-attach" class="btn ghost small" title="Attach an image for a vision model">Attach image</button>
             <button type="button" id="chat-add-document" class="btn ghost small" title="Read every PDF page with the main vision model and save the result to memory">Add document</button>
             <button type="button" id="chat-doc-scope-toggle" class="btn ghost small" title="Choose which analysed documents this chat may use">Document memory</button>
@@ -142,8 +144,12 @@
               <option value="">Knowledge: off</option>
               <option value="auto">Auto (route by folder)</option>
             </select>
+          </div>
+          <div class="composer-row">
+            <button type="button" id="composer-tools-toggle" class="btn ghost small" title="Message options">＋ Options</button>
             <span class="hint">Enter to send · Shift+Enter for a new line</span>
             <span class="grow"></span>
+            <button type="button" id="jump-latest" class="jump-latest hidden" title="Jump to the newest message">↓ Latest</button>
             <button type="button" id="stop" class="btn ghost hidden">Stop</button>
             <button type="submit" id="send" class="btn primary">Send</button>
           </div>
@@ -733,5 +739,6 @@
 <script src="/static/vendor/katex/katex.min.js"></script>
 <script src="/static/vendor/katex/auto-render.min.js"></script>
 <script src="/static/app.js?v=__AIO_ASSET_VERSION__"></script>
+<script src="/static/enhance.js?v=__AIO_ASSET_VERSION__"></script>
 </body>
 </html>

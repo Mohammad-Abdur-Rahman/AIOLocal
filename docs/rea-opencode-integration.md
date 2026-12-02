@@ -80,6 +80,56 @@ interop with REA's forked MCP SDK.
 
 ---
 
+## 1.5 Can OpenCode run without a separate server? (self-investigated, 2026-12-02)
+
+A delegated research agent was launched for the OpenCode chat-UI internals and embeddability
+question, but it could not run: the `:free` model allowance was exhausted until 2026-12-07 13:07 UTC
+(`deepseek-v4.1-flash` on the plan/balance would be needed). Rather than wait, this section records
+what the on-disk sources already establish. Line numbers are from the reference 2.4.1 tree unless
+noted; anything inferred rather than read directly is marked **inferred**.
+
+**Short answer: not as a library inside the Python process.** OpenCode can run without a *visible*
+separate window (AIO already embeds its UI at `/server/<b64>/session/<id>`), but it always runs as
+its own **Bun** process. What AIO can remove is the separate *window*, not the separate *server*.
+
+**Evidence**
+
+- **Runtime is Bun, not Python.** Installed app is a self-contained Bun-compiled `opencode.exe`
+  (§2.1; `packageManager: bun@1.4.4`). AIO is CPython/FastAPI. There is no supported way to load a
+  Bun `serve` inside a Python worker; the supported seam is loopback HTTP.
+- **The server graph is an Effect service graph, not an importable function.** `createServer(source,
+  options)` and the `applicationServiceNodes` composition (§2.1, §3.5 for REA's analogue) are wired
+  through `AppNodeBuilder`/`HttpApiBuilder`. The SDK composes client+core+server (`sdk` package,
+  §2.1 layering rule); there is no documented "call one prompt in-process" entry point.
+- **The session loop is explicitly not an in-memory loop.** "Each step is one explicit `llm.stream`
+  call … Do not add an in-memory tool loop" (§2.2). The loop is bound to `SessionExecution`
+  (process-global, session-id based) and durable `session_inbox` rows. Re-hosting it in Python would
+  mean reimplementing admission, step, tool-fiber, cancellation and permission machinery.
+- **AIO already embeds it.** `embed_url()` builds `/server/<b64url(server)>/session/<id>?auth_token=…`
+  and `start()` spawns `opencode serve --hostname 127.0.0.1 --port <port>` (§4). So "no separate
+  server" is already true from the user's point of view: one window, one loopback child.
+
+**Options if the child process itself must go**
+
+1. **Keep the child, hide it further** (current + optional tray/embedded frame only). Lowest risk;
+   preserves permissions, diffs, codemode, cancellation.
+2. **Call OpenCode's HTTP API from Python and drop the embedded UI.** Still a Bun child; removes the
+   frame, not the process. Useful only if the frame is the problem.
+3. **Reimplement the agent loop in Python** (the old v1 idea). Rejected in §0/v2: forks permission,
+   diff and codemode behaviour and was the source of replies leaking into chat.
+4. **Ship a newer OpenCode that exposes a library seam.** `ctx.tool.transform`/`ctx.mcp.transform`
+   exist in 2.4.1 (§5); even then the runtime is Bun, so Python still talks HTTP.
+
+**Decision recorded:** keep OpenCode as a loopback child embedded in the Code view. Chat's own
+read-only tools (§2 of `next-phase-unified-chat.md`) remove the need to route chat through it. If a
+future requirement is "one OS process", the only honest path is option 3, with the reimplementation
+cost accepted explicitly.
+
+**Still unverified (would need a live 2.2.5 probe):** whether `ctx.tool.transform` exists on the
+installed 2.2.5 binary (2.4.1 reference only; `ctx.websearch.transform` is already used on 2.2.5).
+
+---
+
 ## 2. System A — OpenCode internals (reference 2.4.1; installed 2.2.5)
 
 ### 2.1 Monorepo / process layout

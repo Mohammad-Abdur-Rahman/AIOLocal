@@ -127,6 +127,7 @@ even when tool execution worked. The surfaces are therefore split:
 ┌ AIO chat ───────────────────────────────────────────┐
 │ message → /v1/chat/completions (gateway)            │
 │ memory + KB + per-message web search → direct model │
+│ read-only tools: memory_search, document_list/read  │
 └─────────────────────────────────────────────────────┘
 
 ┌ Code view ──────────────────────────────────────────┐
@@ -141,14 +142,32 @@ even when tool execution worked. The surfaces are therefore split:
 | --- | --- | --- |
 | `read/grep/glob/edit/patch/write/bash`, skills, subagents | OpenCode (Code view only) | Permission model, diffs, codemode already exist |
 | REA families (19) | AIO's own REA console only | REA is its own surface and is deliberately not exposed to OpenCode |
-| `document.*` (page text, regions, index) | AIO chat | Owned by `documents.py` |
-| `memory.*` (recall, outline) | AIO chat | Owned by `memory/` |
+| `document.*` (page text, regions, index) | AIO chat | Owned by `documents.py`; exposed to the chat model read-only as `document_list` / `document_read` |
+| `memory.*` (recall, outline) | AIO chat | Owned by `memory/`; exposed as `memory_search` |
 | `image.generate`, knowledge search | AIO chat | Owned by `images.py`, `knowledge.py` |
 | `websearch` | AIO chat per-message checkbox; OpenCode's own provider in the Code view | The two switches are independent; the chat header is `X-AIO-Web: 1` |
 
 **Transport.** `CodeWorkspace` still starts `opencode serve` on a loopback port
 with a password (`code.py`), writes its config, and exposes the embedded UI. The
 gateway no longer calls its prompt API, so no Code reply can enter the chat.
+
+**Chat tools (implemented after 0.4.6).** The direct-model chat now has a small
+read-only tool loop of its own, so a vague message can reach local data without
+delegating to OpenCode:
+
+- Catalog: `memory_search`, `document_list`, `document_read` (`chattools.py`).
+  File, shell and code tools stay in the Code view; there is no second file
+  agent and no REA exposure.
+- Gate: the browser sends `X-AIO-Tools: 1` (composer **Tools** switch, on by
+  default, plus the `chat_tools_enabled` setting). OpenCode never sends it, so
+  its own tool loop is never wrapped twice. Tool groups follow the same
+  `conversation_tools` checklist; a group that is not `on` contributes no tool.
+- Streaming: the gateway consumes tool-call deltas, runs the tool while the
+  model gate is released, appends the tool result to the conversation and
+  continues the **same** SSE response. The client sees one continuous answer
+  and the turn is archived once. Capped at three tool rounds.
+- Compatibility: if the upstream rejects `tools` (400/404/422) the gateway
+  retries once without them and answers normally.
 
 ---
 

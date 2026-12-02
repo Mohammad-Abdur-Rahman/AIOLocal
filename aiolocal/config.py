@@ -100,6 +100,9 @@ class Settings:
     short_history_turns: int = 6
     memory_enabled: bool = True
     memory_hint: bool = True
+    # Let the chat model call AIO's own read-only tools (memory, documents).
+    # Independently per message via the composer's Tools switch.
+    chat_tools_enabled: bool = True
     embedding_backend: str = "hash"  # "hash" or "ovms"
     embedding_model: str = "qwen3-embedding-0.6b"
     embed_dim: int = 256

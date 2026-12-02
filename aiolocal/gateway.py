@@ -24,6 +24,7 @@ from .context import AppContext
 from .errors import safe_failure
 from .llm import UpstreamError
 from .modelgate import MODEL_GATE
+from . import chattools
 from .memory import store, semantic
 from .memory.assemble import InputTooLarge, assemble
 from .memory import treebuild, tree
@@ -1321,6 +1322,38 @@ async def chat_completions(request: Request):
 
     data: dict | None = None
 
+    # The browser chat may ask the model to call AIO's own read-only tools. The
+    # header is only sent by that client, so OpenCode's own tool loop (it sends
+    # tool results back through this gateway) is never wrapped a second time.
+    tool_specs: list[dict] = []
+    if (
+        headers.get("x-aio-tools") == "1"
+        and stream
+        and not fold
+        and not plan.get("image_parts")
+    ):
+        tool_specs = chattools.specs(ctx, conversation_id)
+    if tool_specs:
+        return StreamingResponse(
+            _stream_with_tools(
+                ctx,
+                payload,
+                conversation_id,
+                request_id,
+                user_msg_id,
+                user_text,
+                plan,
+                tool_specs,
+            ),
+            media_type="text/event-stream",
+            headers={
+                **plan_headers(conversation_id, request_id),
+                **_memory_headers(plan),
+                "Cache-Control": "no-cache, no-transform",
+                "X-Accel-Buffering": "no",
+            },
+        )
+
     if data is None and stream and not fold:
         try:
             lease = await acquire_model_slot(ctx)
@@ -1512,6 +1545,239 @@ async def _stream_and_archive(
                 "memory_items": len(plan.get("items") or []),
             },
         )
+
+
+_MAX_TOOL_ROUNDS = 3
+
+
+def _frame(request_id: str, model: str, delta: dict, finish: str | None = None) -> bytes:
+    """One OpenAI-compatible SSE frame, encoded once."""
+    body = {
+        "id": f"chatcmpl-{request_id}",
+        "object": "chat.completion.chunk",
+        "created": int(time.time()),
+        "model": model,
+        "choices": [{"index": 0, "delta": delta, "finish_reason": finish}],
+    }
+    return f"data: {json.dumps(body, ensure_ascii=False)}\n\n".encode("utf-8")
+
+
+async def _stream_with_tools(
+    ctx: AppContext,
+    payload: dict,
+    conversation_id: str,
+    request_id: str,
+    user_message_id: str,
+    user_text: str,
+    plan: dict,
+    tool_specs: list[dict],
+) -> AsyncIterator[bytes]:
+    """Stream an answer, executing chat tools between model rounds.
+
+    The client sees one continuous answer: content deltas are relayed as they
+    arrive, tool-call deltas are consumed by the gateway, each tool runs, and the
+    next model round is appended to the same stream. The model gate is taken per
+    round (not for the whole response), so a slow tool never blocks chat, and a
+    tool that needs an embedding call cannot race a generation.
+    """
+    model = str(payload.get("model") or "")
+    messages = [dict(m) for m in payload.get("messages") or []]
+    # A short, explicit nudge helps small local models decide to reach for a
+    # tool when the user is vague; the tool descriptions carry the detail. It is
+    # added per round, so the final no-tool round does not advertise tools.
+    tool_hint = (
+        "\n\nTools are available for this turn. If the user refers to earlier "
+        "context, saved memory, or an attached document without giving details, "
+        "call the matching tool instead of guessing. Do not describe the call; "
+        "answer once you have the result."
+    )
+    base = {
+        key: value
+        for key, value in payload.items()
+        if key not in ("messages", "tools", "tool_choice")
+    }
+    content_parts: list[str] = []
+    rounds = 0
+    try:
+        while True:
+            body = dict(base)
+            tools_sent = bool(tool_specs) and rounds < _MAX_TOOL_ROUNDS
+            round_messages = [dict(m) for m in messages]
+            if tools_sent:
+                for message in round_messages:
+                    if message.get("role") == "system":
+                        message["content"] = str(message.get("content") or "") + tool_hint
+                        break
+                else:
+                    round_messages.insert(
+                        0, {"role": "system", "content": tool_hint.strip()}
+                    )
+                body["tools"] = tool_specs
+            body["messages"] = round_messages
+
+            tool_calls: dict[int, dict] = {}
+            round_text: list[str] = []
+            lease: ModelLease | None = None
+            upstream_resp: httpx.Response | None = None
+            try:
+                lease = await acquire_model_slot(ctx)
+                try:
+                    upstream_resp = await ctx.upstream.start_stream(body)
+                except UpstreamError as exc:
+                    if rounds == 0 and exc.status in (400, 404, 422):
+                        # This model/server does not take tool definitions.
+                        # Answer exactly as before rather than failing the turn.
+                        tool_specs = []
+                        continue
+                    raise
+
+                buffer = ""
+                async for chunk in upstream_resp.aiter_bytes():
+                    buffer += chunk.decode("utf-8", "ignore")
+                    while "\n" in buffer:
+                        raw, buffer = buffer.split("\n", 1)
+                        line = raw.strip("\r")
+                        if not line.startswith("data:"):
+                            continue
+                        data = line[5:].strip()
+                        if not data or data == "[DONE]":
+                            continue
+                        try:
+                            obj = json.loads(data)
+                        except json.JSONDecodeError:
+                            continue
+                        choices = obj.get("choices") or []
+                        if not choices:
+                            continue
+                        choice = choices[0]
+                        delta = choice.get("delta") or {}
+                        if delta.get("tool_calls"):
+                            for call in delta["tool_calls"]:
+                                index = int(call.get("index", 0))
+                                slot = tool_calls.setdefault(
+                                    index, {"id": "", "name": "", "arguments": ""}
+                                )
+                                if call.get("id"):
+                                    slot["id"] = str(call["id"])
+                                function = call.get("function") or {}
+                                if function.get("name"):
+                                    slot["name"] = str(function["name"])
+                                if function.get("arguments"):
+                                    slot["arguments"] += str(function["arguments"])
+                            continue
+                        if delta.get("content"):
+                            round_text.append(str(delta["content"]))
+                        # Never relay a preliminary finish_reason: this answer
+                        # continues after its tools have run.
+                        if (
+                            delta.get("content")
+                            or delta.get("reasoning_content")
+                            or delta.get("role")
+                        ):
+                            yield _frame(request_id, model, delta)
+            except ModelBusy:
+                yield _frame(
+                    request_id,
+                    model,
+                    {
+                        "content": (
+                            "The local model is still answering another request. "
+                            "Try again in a moment."
+                        )
+                    },
+                )
+                return
+            except (UpstreamError, httpx.HTTPError) as exc:
+                reason = (
+                    _upstream_message(exc, model)
+                    if isinstance(exc, UpstreamError)
+                    else _model_server_error(ctx, exc)
+                )
+                yield _frame(request_id, model, {"content": f"**Error:** {reason}"})
+                return
+            finally:
+                if upstream_resp is not None:
+                    await upstream_resp.aclose()
+                if lease is not None:
+                    # Tools and the next round run outside the gate.
+                    lease.release()
+
+            content_parts.extend(round_text)
+            calls = (
+                [tool_calls[i] for i in sorted(tool_calls)]
+                if tools_sent and tool_calls
+                else []
+            )
+            if not calls or rounds >= _MAX_TOOL_ROUNDS:
+                break
+
+            assistant_calls = [
+                {
+                    "id": call["id"] or f"call_{index}",
+                    "type": "function",
+                    "function": {
+                        "name": call["name"],
+                        "arguments": call["arguments"] or "{}",
+                    },
+                }
+                for index, call in enumerate(calls)
+            ]
+            messages.append(
+                {
+                    "role": "assistant",
+                    "content": "".join(round_text) or None,
+                    "tool_calls": assistant_calls,
+                }
+            )
+            for call in assistant_calls:
+                result = await chattools.run(
+                    ctx,
+                    conversation_id,
+                    str(call["function"]["name"]),
+                    str(call["function"]["arguments"]),
+                )
+                messages.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": call["id"],
+                        "content": result,
+                    }
+                )
+            rounds += 1
+        yield _frame(request_id, model, {}, "stop")
+    finally:
+        content = "".join(content_parts)
+        try:
+            assistant_id, inserted = _archive_assistant(
+                ctx,
+                conversation_id=conversation_id,
+                content=content,
+                tool_calls=[],
+                request_id=request_id,
+                model=model,
+            )
+            if inserted and content.strip():
+                _enqueue_filing(
+                    ctx,
+                    conversation_id=conversation_id,
+                    user_message_id=user_message_id,
+                    assistant_message_id=assistant_id,
+                    user_text=user_text,
+                    assistant_text=content,
+                )
+                _record_tree_usage(ctx, plan)
+            ctx.bus.publish(
+                "chat_done",
+                {
+                    "conversation_id": conversation_id,
+                    "request_id": request_id,
+                    "chars": len(content),
+                    "memory_items": len(plan.get("items") or []),
+                    "tool_rounds": rounds,
+                },
+            )
+        except Exception:  # archiving must never break a delivered answer
+            log.exception("could not archive a tool-assisted chat turn")
 
 
 async def _passthrough(ctx: AppContext, body: dict):

@@ -344,7 +344,12 @@
   async function refreshState() {
     try {
       const payload = await api("/state");
+      const firstLoad = !state.settings;
       state.settings = payload.settings;
+      if (firstLoad) {
+        const tools = $("#chat-tools");
+        if (tools) tools.checked = payload.settings.chat_tools_enabled !== false;
+      }
       state.stats = payload.stats;
       state.models = payload.models;
       state.paths = payload.paths;
@@ -768,6 +773,8 @@
     if (knowledge) headers["X-AIO-Knowledge"] = knowledge;
     const webSearch = $("#chat-web");
     if (webSearch && webSearch.checked) headers["X-AIO-Web"] = "1";
+    const chatTools = $("#chat-tools");
+    if (chatTools && chatTools.checked) headers["X-AIO-Tools"] = "1";
 
     try {
       const res = await fetch("/v1/chat/completions", {
@@ -3069,6 +3076,7 @@
     set("#set-model-queue", s.model_queue_timeout_seconds);
     check("#set-memory", s.memory_enabled);
     check("#set-hint", s.memory_hint);
+    check("#set-chat-tools", s.chat_tools_enabled !== false);
     check("#set-web-search", s.web_search_enabled === true);
     set("#set-docling", s.docling_path);
     set("#set-mineru", s.mineru_path);
@@ -3109,6 +3117,7 @@
       model_queue_timeout_seconds: parseInt($("#set-model-queue").value, 10),
       memory_enabled: $("#set-memory").checked,
       memory_hint: $("#set-hint").checked,
+      chat_tools_enabled: $("#set-chat-tools").checked,
       web_search_enabled: $("#set-web-search").checked,
       docling_path: $("#set-docling").value.trim(),
       mineru_path: $("#set-mineru").value.trim(),
@@ -3126,6 +3135,8 @@
     try {
       const result = await api("/settings", { method: "PUT", body: payload });
       state.settings = result.settings;
+      const toolsBox = $("#chat-tools");
+      if (toolsBox) toolsBox.checked = result.settings.chat_tools_enabled !== false;
       $("#settings-status").textContent = "Saved.";
       toast("Settings saved.");
       applyPills({ settings: result.settings, models: state.models || {} });

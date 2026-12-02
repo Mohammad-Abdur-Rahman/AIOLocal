@@ -255,7 +255,11 @@ The base URL must be passed because AIO may pick a port other than 7317.
 - `ctx.session.get({ sessionID })` — reads `metadata.aio_conversation` when
   present and falls back to the session id. The input is an object
   (`plugin/src/promise/adapter.ts:679`, `protocol/src/groups/session.ts:237`).
-- No `ctx.tool.transform`: `hard_off` would need it, and it is deferred.
+- `ctx.tool.transform` exists in the 2.4.1 reference (`plugin/src/effect/tool.ts`
+  and `core/src/plugin/host.ts`), and the same editor/transform container already
+  runs on the installed 2.2.5 for `ctx.websearch.transform`; the shipped plugin
+  does not use the tool transform yet. `hard_off` still removes tools from the
+  catalog via `PATCH /api/session/{id}`.
 
 The plugin reads the current checklist from AIO over loopback
 (`GET /api/v1/tools/state?conversation=…`) with the `X-AIO-Token` header and

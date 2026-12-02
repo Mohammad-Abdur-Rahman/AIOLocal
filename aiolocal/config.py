@@ -121,6 +121,9 @@ class Settings:
     ovms_auto_start: bool = True
     # Generation
     temperature: float = 0.7
+    # Only one chat completion may use the local model at a time. Requests wait
+    # up to this many seconds for the slot, then receive 503 instead of racing.
+    model_queue_timeout_seconds: int = 300
     # Knowledge base (separate from conversation memory; opt-in per message)
     knowledge_enabled: bool = True
     knowledge_top_k: int = 6
@@ -168,6 +171,7 @@ class Settings:
         if self.embedding_backend not in ("hash", "ovms"):
             self.embedding_backend = "hash"
         self.temperature = max(0.0, min(float(self.temperature), 2.0))
+        self.model_queue_timeout_seconds = max(0, min(int(self.model_queue_timeout_seconds), 3600))
         self.knowledge_top_k = max(1, min(int(self.knowledge_top_k), 20))
         self.knowledge_enrich_batch = max(1, min(int(self.knowledge_enrich_batch), 100))
         self.knowledge_auto_folders = max(1, min(int(self.knowledge_auto_folders), 6))

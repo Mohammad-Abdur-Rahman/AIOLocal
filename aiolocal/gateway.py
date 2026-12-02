@@ -8,6 +8,7 @@ stops clients from injecting their own RAG blocks.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import re
@@ -17,10 +18,12 @@ from typing import AsyncIterator
 import httpx
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse, StreamingResponse
+from starlette.background import BackgroundTask
 
 from .context import AppContext
 from .errors import safe_failure
 from .llm import UpstreamError
+from .modelgate import MODEL_GATE
 from .memory import store, semantic
 from .memory.assemble import InputTooLarge, assemble
 from .memory import treebuild, tree
@@ -58,6 +61,61 @@ def _error(status: int, message: str, code: str, kind: str = "invalid_request_er
     return JSONResponse(
         status_code=status,
         content={"error": {"message": message, "type": kind, "code": code, "param": None}},
+    )
+
+
+class ModelBusy(Exception):
+    """The single model slot did not free up within the configured wait."""
+
+    def __init__(self, waited: float) -> None:
+        super().__init__(f"local model busy for {waited:.0f}s")
+        self.waited = waited
+
+
+class ModelLease:
+    """Hold on the one model slot; releasing twice is harmless."""
+
+    __slots__ = ("_released",)
+
+    def __init__(self) -> None:
+        self._released = False
+
+    def release(self) -> None:
+        if self._released:
+            return
+        self._released = True
+        MODEL_GATE.release()
+
+
+async def acquire_model_slot(ctx: AppContext) -> ModelLease:
+    """Serialise every generation so the local model server never sees two at once.
+
+    Chat, the embedded OpenCode agent and the background document/memory workers
+    all reach the same model, so this one gate is enough. Async callers poll with
+    a non-blocking acquire and yield between attempts, which keeps the event loop
+    free and cancellation safe. A caller waits at most
+    ``settings.model_queue_timeout_seconds`` (0 means fail immediately) and then
+    receives a clear 503 instead of a dropped upstream request.
+    """
+    wait = max(0, int(getattr(ctx.settings, "model_queue_timeout_seconds", 300) or 0))
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + wait
+    while True:
+        if MODEL_GATE.acquire(0):
+            return ModelLease()
+        if wait <= 0 or loop.time() >= deadline:
+            raise ModelBusy(wait)
+        await asyncio.sleep(0.02)
+
+
+def _model_busy_response(exc: ModelBusy) -> JSONResponse:
+    waited = f" Waited {exc.waited:.0f}s." if exc.waited else ""
+    return _error(
+        503,
+        "The local model is already answering another request."
+        f"{waited} Try again once the current answer finishes.",
+        "model_busy",
+        "model_busy",
     )
 
 
@@ -1265,8 +1323,13 @@ async def chat_completions(request: Request):
 
     if data is None and stream and not fold:
         try:
+            lease = await acquire_model_slot(ctx)
+        except ModelBusy as exc:
+            return _model_busy_response(exc)
+        try:
             upstream_resp = await ctx.upstream.start_stream(payload)
         except UpstreamError as exc:
+            lease.release()
             return _error(
                 502,
                 _upstream_message(exc, str(payload.get("model") or "")),
@@ -1274,14 +1337,20 @@ async def chat_completions(request: Request):
                 "upstream_error",
             )
         except httpx.HTTPError as exc:
+            lease.release()
             return _error(
                 503,
                 _model_server_error(ctx, exc),
                 "upstream_unavailable",
                 "upstream_error",
             )
+        except BaseException:
+            lease.release()
+            raise
         return StreamingResponse(
-            _stream_and_archive(ctx, upstream_resp, conversation_id, request_id, user_msg_id, user_text, plan),
+            _stream_and_archive(
+                ctx, upstream_resp, conversation_id, request_id, user_msg_id, user_text, plan, lease
+            ),
             media_type="text/event-stream",
             headers={
                 **plan_headers(conversation_id, request_id),
@@ -1289,9 +1358,14 @@ async def chat_completions(request: Request):
                 "Cache-Control": "no-cache, no-transform",
                 "X-Accel-Buffering": "no",
             },
+            background=BackgroundTask(lease.release),
         )
 
     if data is None:
+        try:
+            lease = await acquire_model_slot(ctx)
+        except ModelBusy as exc:
+            return _model_busy_response(exc)
         try:
             data = await ctx.upstream.complete(payload)
         except UpstreamError as exc:
@@ -1303,6 +1377,8 @@ async def chat_completions(request: Request):
                 "upstream_unavailable",
                 "upstream_error",
             )
+        finally:
+            lease.release()
 
     content = ""
     tool_calls: list[dict] = []
@@ -1378,6 +1454,7 @@ async def _stream_and_archive(
     user_message_id: str,
     user_text: str,
     plan: dict,
+    lease: ModelLease,
 ) -> AsyncIterator[bytes]:
     state: dict = {"content": [], "reasoning": [], "tool_calls": {}, "finish_reason": None}
     buffer = ""
@@ -1401,6 +1478,11 @@ async def _stream_and_archive(
             pass
     finally:
         await upstream_resp.aclose()
+        # Free the model slot before the (fast, local) archive work so the next
+        # waiting request starts as soon as the stream is done. Releasing twice
+        # is harmless; the response background task is only a safety net for
+        # clients that disconnect mid-stream.
+        lease.release()
         content = "".join(state["content"])
         tool_calls = [state["tool_calls"][k] for k in sorted(state["tool_calls"])]
         assistant_id, inserted = _archive_assistant(
@@ -1437,11 +1519,20 @@ async def _passthrough(ctx: AppContext, body: dict):
     payload = _apply_generation_defaults(ctx, dict(body))
     if payload.get("stream"):
         try:
+            lease = await acquire_model_slot(ctx)
+        except ModelBusy as exc:
+            return _model_busy_response(exc)
+        try:
             upstream_resp = await ctx.upstream.start_stream(payload)
         except UpstreamError as exc:
+            lease.release()
             return _error(502, _upstream_message(exc, str(payload.get("model") or "")), "upstream_error", "upstream_error")
         except httpx.HTTPError as exc:
+            lease.release()
             return _error(503, _model_server_error(ctx, exc), "upstream_unavailable", "upstream_error")
+        except BaseException:
+            lease.release()
+            raise
 
         async def relay() -> AsyncIterator[bytes]:
             try:
@@ -1449,8 +1540,17 @@ async def _passthrough(ctx: AppContext, body: dict):
                     yield chunk
             finally:
                 await upstream_resp.aclose()
+                lease.release()
 
-        return StreamingResponse(relay(), media_type="text/event-stream")
+        return StreamingResponse(
+            relay(),
+            media_type="text/event-stream",
+            background=BackgroundTask(lease.release),
+        )
+    try:
+        lease = await acquire_model_slot(ctx)
+    except ModelBusy as exc:
+        return _model_busy_response(exc)
     try:
         data = await ctx.upstream.complete(payload)
         return JSONResponse(content=data)
@@ -1458,6 +1558,8 @@ async def _passthrough(ctx: AppContext, body: dict):
         return _error(502, _upstream_message(exc, str(payload.get("model") or "")), "upstream_error", "upstream_error")
     except httpx.HTTPError as exc:
         return _error(503, _model_server_error(ctx, exc), "upstream_unavailable", "upstream_error")
+    finally:
+        lease.release()
 
 
 @router.get("/v1/models")

@@ -3066,6 +3066,7 @@
     set("#set-embedding-model", s.embedding_model);
     set("#set-filing-model", s.filing_model);
     set("#set-temp", s.temperature);
+    set("#set-model-queue", s.model_queue_timeout_seconds);
     check("#set-memory", s.memory_enabled);
     check("#set-hint", s.memory_hint);
     check("#set-web-search", s.web_search_enabled === true);
@@ -3105,6 +3106,7 @@
       embedding_model: $("#set-embedding-model").value.trim(),
       filing_model: $("#set-filing-model").value.trim(),
       temperature: parseFloat($("#set-temp").value),
+      model_queue_timeout_seconds: parseInt($("#set-model-queue").value, 10),
       memory_enabled: $("#set-memory").checked,
       memory_hint: $("#set-hint").checked,
       web_search_enabled: $("#set-web-search").checked,

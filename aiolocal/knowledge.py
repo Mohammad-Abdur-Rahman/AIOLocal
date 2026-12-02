@@ -39,6 +39,7 @@ import numpy as np
 
 from .db import now_ms
 from .llm import api_url
+from .modelgate import MODEL_GATE
 from .memory.text import (
     _STOPWORDS,
     _WORD_RE,
@@ -2051,7 +2052,7 @@ class KnowledgeWorker:
             "stream": False,
         }
         try:
-            with httpx.Client(
+            with MODEL_GATE.hold(), httpx.Client(
                 timeout=httpx.Timeout(120.0, connect=5.0),
                 trust_env=False,
             ) as client:

@@ -6,6 +6,34 @@ All notable changes to AIO Local are recorded here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- **One model slot.** The gateway now serialises every generation that reaches
+  the local model: chat, the embedded OpenCode agent, document vision, task
+  drafts, memory filing, knowledge enrichment and tree summaries take a single
+  process-wide gate. A second request waits up to
+  `model_queue_timeout_seconds` (default 300; `0` fails immediately) and then
+  gets a clear `503 model_busy` answer instead of racing the model server. This
+  removes the concurrent-generation slowdown/crash when chat and Code are used
+  together.
+- **Message actions.** Every chat message has copy and reply buttons plus a
+  right-click menu (copy, reply, select text). Reply quotes the chosen message
+  into the next turn and can be cancelled from the composer.
+- **Focus mode.** The sidebar and the composer's message options (attach image,
+  add document, document memory, web search, knowledge) collapse into labelled
+  toggles so the conversation fills the window. The sidebar state is remembered.
+
+### Changed
+
+- **Web UI restyled on OpenCode's design language.** The same screens now use
+  OpenCode's `oc-2` dark palette, layered surfaces, 13px type scale, square
+  accent checkboxes, elevation shadows and short motion. Every existing control,
+  bound element id and feature is preserved; nothing was removed.
+- **Streaming no longer fights the reader.** Tokens are appended to one text
+  node instead of re-rendering the whole message on every frame, so text can be
+  selected while an answer arrives. The view only follows the bottom while the
+  reader is already there, and a "Latest" button returns when they scroll up.
+
 ## [0.4.6] - 2026-12-02
 
 ### Removed

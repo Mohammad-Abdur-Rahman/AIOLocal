@@ -53,16 +53,18 @@ gateway (AIO `/v1`)** today — plus a history of spawning REA twice. The design
 > **One server (AIO) · one model gate · one memory · one UI · one tool catalog.**
 
 The primary lever is the **model gate**. AIO's gateway is already the only path the model is reached
-through (both chat and OpenCode use `baseURL http://127.0.0.1:7317/v1`). It does **not** currently
-serialize requests:
+through (both chat and OpenCode use `baseURL http://127.0.0.1:7317/v1`). It originally did **no**
+serialization:
 
-- `gateway.py:1231-1304` awaits `ctx.upstream.start_stream/complete` directly; concurrent callers race.
-- `aiolocal/tasks.py:1248` already notes: *"A busy or reloading local model server can drop a request
+- `gateway.py` awaited `ctx.upstream.start_stream/complete` directly; concurrent callers raced.
+- `aiolocal/tasks.py:1248` already noted: *"A busy or reloading local model server can drop a request
   (HTTP 404 …)"* — the observed failure mode.
 
-So the first, highest-value change is an admission gate at the gateway (a per-upstream semaphore /
-queue), independent of how tools are wired. Everything else (tools, memory, UI) is then about
-removing seams, not adding machinery.
+**This is now implemented** (see §7.1 and `aiolocal/modelgate.py`): every model path — the gateway
+(chat and OpenCode) and the background document/memory workers — takes one process-wide gate. A
+second request waits up to `model_queue_timeout_seconds` (default 300, `0` = fail fast) and then gets
+a clear `503 model_busy` instead of racing the model server. Everything else (tools, memory, UI) is
+then about removing seams, not adding machinery.
 
 **Recommended target (§7):** AIO becomes the single host that owns the model gate, the memory, the
 UI, and the one REA process. OpenCode remains the one tool-using agent and receives REA's tools
@@ -654,12 +656,14 @@ Gives chat its own tool loop and reintroduces two model tool paths; contrary to 
 
 Ordered by impact:
 
-1. **Add a model admission gate in AIO's gateway.** A per-upstream semaphore (default concurrency 1,
-   configurable) wrapping `start_stream`/`complete` in `chat_completions`, `_passthrough`, and any
-   other upstream call site. Optionally a bounded FIFO queue with a short wait and a clear 429/503
-   when saturated, and let `probe` requests bypass or take priority (they are tiny classification
-   calls). This directly removes the crash/slowdown cause and needs no topology change. Rationale:
-   `gateway.py:1231-1304` has no gate; `tasks.py:1248` documents the busy-server failure.
+1. **Add a model admission gate in AIO's gateway.** ✅ **Implemented.** `aiolocal/modelgate.py` holds
+   one process-wide `threading.Lock`; the gateway acquires it for `start_stream` (released by the
+   response's streaming background task) and `complete`, and the background direct callers
+   (`documents.py`, `tasks.py`, `memory/filing.py`, `knowledge.py`, `memory/treebuild.py`) take the
+   same lock. Async waiters poll with a non-blocking acquire so the event loop never blocks and
+   cancellation cannot leak the lock. `settings.model_queue_timeout_seconds` (default 300; `0` =
+   fail fast) bounds the wait and the gateway answers `503 model_busy` when it expires. Tests:
+   `tests/test_model_gate.py`.
 2. **Keep OpenCode as the one tool-using agent** and surface REA's tools into it with the **Option D
    plugin proxy** so there is one catalog and one checklist. This preserves the 0.4.6 "no `mcp` key"
    contract and avoids both config branching and forked-SDK interop.

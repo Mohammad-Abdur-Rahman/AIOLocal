@@ -20,6 +20,7 @@ from .text import estimate_tokens, first_sentence
 from ..config import Settings, SettingsStore
 from ..db import Database
 from ..llm import api_url
+from ..modelgate import MODEL_GATE
 
 TREE_SYSTEM = (
     "You are the memory roll-up engine of a local AI workspace. You merge "
@@ -376,7 +377,7 @@ class TreeBuilder:
             "chat_template_kwargs": {"enable_thinking": False},
         }
         try:
-            with httpx.Client(timeout=self.timeout, trust_env=False) as client:
+            with MODEL_GATE.hold(), httpx.Client(timeout=self.timeout, trust_env=False) as client:
                 response = client.post(
                     api_url(settings.upstream_base_url, "chat/completions"), json=payload
                 )

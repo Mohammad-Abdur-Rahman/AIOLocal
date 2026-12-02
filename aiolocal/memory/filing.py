@@ -20,6 +20,7 @@ from .text import estimate_tokens, first_sentence, keywords, normalise, truncate
 from ..config import Settings
 from ..db import Database
 from ..llm import api_url
+from ..modelgate import MODEL_GATE
 
 TOPIC_RE = re.compile(r"^[a-z0-9][a-z0-9/_-]{1,60}$")
 ALLOWED_KINDS = {"episodic", "profile", "project", "decision", "fact", "code", "re"}
@@ -134,7 +135,7 @@ def model_file_turn(
             "stream": False,
             "chat_template_kwargs": {"enable_thinking": False},
         }
-        with httpx.Client(timeout=120.0, trust_env=False) as client:
+        with MODEL_GATE.hold(), httpx.Client(timeout=120.0, trust_env=False) as client:
             response = client.post(api_url(settings.upstream_base_url, "chat/completions"), json=payload)
         if response.status_code >= 400:
             return None

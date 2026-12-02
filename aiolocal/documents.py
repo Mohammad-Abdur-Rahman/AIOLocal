@@ -47,6 +47,7 @@ from .extract import (
     PageResult,
 )
 from .llm import api_url
+from .modelgate import MODEL_GATE
 from .memory import store
 from .memory import semantic
 from .memory import tree, treebuild
@@ -1180,7 +1181,7 @@ class DocumentAnalyzer:
         }
         url = api_url(settings.upstream_base_url, "chat/completions")
         try:
-            with self._client(settings) as client:
+            with self._client(settings) as client, MODEL_GATE.hold():
                 response = client.post(url, json=payload)
             if response.status_code >= 400:
                 return ""
@@ -1351,7 +1352,7 @@ class DocumentAnalyzer:
             "chat_template_kwargs": {"enable_thinking": False},
         }
         url = api_url(settings.upstream_base_url, "chat/completions")
-        with self._client(settings) as client:
+        with self._client(settings) as client, MODEL_GATE.hold():
             response = client.post(url, json=payload)
         if response.status_code >= 400:
             detail = response.text[:400]
@@ -1418,7 +1419,7 @@ class DocumentAnalyzer:
         }
         url = api_url(settings.upstream_base_url, "chat/completions")
         try:
-            with self._client(settings) as client:
+            with self._client(settings) as client, MODEL_GATE.hold():
                 response = client.post(url, json=payload)
             if response.status_code >= 400:
                 return ""
@@ -1461,7 +1462,7 @@ class DocumentAnalyzer:
         }
         url = api_url(settings.upstream_base_url, "chat/completions")
         try:
-            with self._client(settings) as client:
+            with self._client(settings) as client, MODEL_GATE.hold():
                 response = client.post(url, json=payload)
             if response.status_code >= 400:
                 return None

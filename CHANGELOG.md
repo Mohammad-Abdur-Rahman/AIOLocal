@@ -6,6 +6,8 @@ All notable changes to AIO Local are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.4.7] - 2026-12-02
+
 ### Added
 
 - **Chat can call local tools.** A vague question ("what did we decide about

@@ -53,10 +53,11 @@ gateway (AIO `/v1`)** today — plus a history of spawning REA twice. The design
 > **One server (AIO) · one model gate · one memory · one UI · one agent tool catalog.**
 
 "One tool catalog" means OpenCode is the only agent that owns file, shell and code tools and executes
-them. Chat has a separate, deliberately tiny **read-only** catalog (`memory_search`,
-`document_list`, `document_read`) so a vague chat message can reach saved memory or an attached PDF
-without delegating to OpenCode. It never exposes file, shell, code or REA tools, and OpenCode's own
-tool loop is untouched.
+them. A separate **read-only** catalog lets a vague chat message reach saved memory or an attached PDF
+without delegating to OpenCode: `memory_search`, `document_list`, `document_read`
+(`aiolocal/chattools.py`). It never exposes file, shell, code or REA tools, and OpenCode's own
+tool loop is untouched. The chat prompt names the real sidebar destinations (**Code** and
+**Reverse engineering**) so the model never sends the user to a nonexistent "Code view".
 
 The primary lever is the **model gate**. AIO's gateway is already the only path the model is reached
 through (both chat and OpenCode use `baseURL http://127.0.0.1:7317/v1`). It originally did **no**

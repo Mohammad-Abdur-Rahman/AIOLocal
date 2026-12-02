@@ -6,6 +6,16 @@ All notable changes to AIO Local are recorded here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- **The chat no longer sends people hunting for a “Code view”.** The system
+  prompt claimed chat had *no* tool access (stale since chat tools landed) and
+  pointed at a “Code view / REA panel” that does not exist under those names.
+  It now states the real boundary (read-only memory/document tools; no file,
+  shell or REA access) and names the actual sidebar items, **Code** and
+  **Reverse engineering**. The chat toolbar also gains one-click **Code view**
+  and **REA panel** buttons so the places the model mentions are reachable.
+
 ## [0.4.7] - 2026-12-02
 
 ### Added

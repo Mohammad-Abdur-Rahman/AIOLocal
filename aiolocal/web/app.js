@@ -3267,6 +3267,8 @@
     });
     $("#new-chat").addEventListener("click", newConversation);
     $("#delete-chat").addEventListener("click", deleteConversation);
+    $("#chat-open-code").addEventListener("click", () => showView("code"));
+    $("#chat-open-re").addEventListener("click", () => showView("re"));
 
     $("#composer").addEventListener("submit", (event) => {
       event.preventDefault();

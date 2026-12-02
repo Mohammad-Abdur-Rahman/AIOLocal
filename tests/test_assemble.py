@@ -64,13 +64,14 @@ def test_tool_chain_is_preserved():
     assert plan["tool_tokens"] > 0
 
 
-def test_chat_prompt_states_that_it_has_no_tools():
-    """Chat is the direct-model surface; it must not pretend to own REA tools."""
+def test_chat_prompt_states_its_tool_boundary():
+    """Chat has read-only memory/document tools, but no file, shell or REA access."""
     settings = Settings(context_tokens=4096, max_output_tokens=256)
     messages, _ = assemble(settings, user_text="can you call any REA tools?")
     system = messages[0]["content"]
-    assert "no tool access" in system
-    assert "Code view" in system
+    assert "no REA tool of your own" in system
+    assert "sidebar has a Code item" in system
+    assert "Reverse engineering item" in system
     assert "REA" in system
     assert "Never claim to have called a tool" in system
 

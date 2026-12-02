@@ -1510,12 +1510,12 @@ async def _stream_and_archive(
         except Exception:
             pass
     finally:
-        await upstream_resp.aclose()
         # Free the model slot before the (fast, local) archive work so the next
-        # waiting request starts as soon as the stream is done. Releasing twice
-        # is harmless; the response background task is only a safety net for
-        # clients that disconnect mid-stream.
+        # waiting request starts as soon as the stream is done. Release first: a
+        # failing aclose() during cancellation must not leak the slot. Releasing
+        # twice is harmless; the response background task is only a safety net.
         lease.release()
+        await upstream_resp.aclose()
         content = "".join(state["content"])
         tool_calls = [state["tool_calls"][k] for k in sorted(state["tool_calls"])]
         assistant_id, inserted = _archive_assistant(
@@ -1696,13 +1696,19 @@ async def _stream_with_tools(
                 yield _frame(request_id, model, {"content": f"**Error:** {reason}"})
                 return
             finally:
-                if upstream_resp is not None:
-                    await upstream_resp.aclose()
+                # Keep any text this round produced, even if the stream failed
+                # or the reader stopped, before the slot is released.
+                content_parts.extend(round_text)
                 if lease is not None:
-                    # Tools and the next round run outside the gate.
+                    # Release first: a failing aclose() during cancellation must
+                    # not leave the one model slot locked forever.
                     lease.release()
+                if upstream_resp is not None:
+                    try:
+                        await upstream_resp.aclose()
+                    except BaseException:
+                        pass
 
-            content_parts.extend(round_text)
             calls = (
                 [tool_calls[i] for i in sorted(tool_calls)]
                 if tools_sent and tool_calls
@@ -1725,7 +1731,7 @@ async def _stream_with_tools(
             messages.append(
                 {
                     "role": "assistant",
-                    "content": "".join(round_text) or None,
+                    "content": "".join(round_text),
                     "tool_calls": assistant_calls,
                 }
             )
@@ -1805,8 +1811,8 @@ async def _passthrough(ctx: AppContext, body: dict):
                 async for chunk in upstream_resp.aiter_bytes():
                     yield chunk
             finally:
-                await upstream_resp.aclose()
                 lease.release()
+                await upstream_resp.aclose()
 
         return StreamingResponse(
             relay(),

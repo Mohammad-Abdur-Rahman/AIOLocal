@@ -1,10 +1,12 @@
 # Next phase — tool-calling surfaces (v2, source-verified)
 
-Status: **through 0.4.5.** P0-1 through P0-4, the checklist (including live
-`hard_off` catalog removal), the AIO plugin, REA over MCP and the opt-in VGSP
-parser are all in the tree and covered by tests. **Chat and Code are separate
-surfaces as of 0.4.5:** a normal chat turn always uses AIO's direct model path,
-and the embedded OpenCode session lives only in the Code view. What remains
+Status: **through the unreleased 0.4.7 work.** P0-1 through P0-4, the checklist
+(including live `hard_off` catalog removal), the AIO plugin, REA over MCP, the
+opt-in VGSP parser, the single model gate and the read-only chat tool loop are
+all in the tree and covered by tests. **Chat and Code remain separate
+surfaces:** a normal chat turn uses AIO's direct model path (and may call
+`memory_search` / `document_*` tools), while the embedded OpenCode session lives
+only in the Code view and keeps the file, shell and code tools. What remains
 opt-in or ahead is noted per section. Every claim below was checked against the
 actual sources on this machine; the evidence is cited inline as `file:line`.
 Anything not backed by a citation is marked **unverified**.

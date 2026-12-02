@@ -846,9 +846,6 @@ class CodeWorkspace:
             },
             "model": f"aiolocal/{chosen}",
         }
-        mcp = self._mcp_config(settings)
-        if mcp:
-            config["mcp"] = mcp
         plugin_path = self._write_plugin(token)
         if plugin_path:
             config["plugins"] = [
@@ -866,25 +863,6 @@ class CodeWorkspace:
             pass
         os.replace(tmp, path)
         return path
-
-    def _mcp_config(self, settings) -> dict:
-        """MCP servers OpenCode should start. REA is added only when it can run.
-
-        The config shape is version-dependent: OpenCode 2.2.x reads ``mcp`` as a
-        flat name → server map, while 2.4 moved servers under ``mcp.servers``.
-        Writing the wrong shape is silent — OpenCode starts with no MCP tools —
-        so the installed binary's version decides which one is written.
-        """
-        from .reverse import mcp_server_spec
-
-        tools_dir = self.paths.tools_dir if hasattr(self.paths, "tools_dir") else None
-        spec = mcp_server_spec(settings, tools_dir)
-        if not spec:
-            return {}
-        match = re.search(r"(\d+)\.(\d+)", self.version() or "")
-        if match and (int(match.group(1)), int(match.group(2))) >= (2, 4):
-            return {"servers": {"rea": spec}}
-        return {"rea": spec}
 
     def _write_plugin(self, token: str) -> str:
         """Write the AIO plugin directory and return its absolute path.

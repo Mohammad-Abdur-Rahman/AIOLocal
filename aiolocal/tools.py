@@ -114,12 +114,6 @@ GROUPS: tuple[Group, ...] = (
         ),
     ),
     Group(
-        name="rea",
-        label="Reverse engineering",
-        description="REA's disassembly, decompilation and binary analysis tools.",
-        patterns=("rea_*",),
-    ),
-    Group(
         name="search",
         label="Web search",
         description="Look up current information on the web.",
@@ -224,7 +218,7 @@ def rules(db: Database, conversation_id: str) -> list[dict]:
     produces no rule on purpose: the tool must stay visible so the plugin can
     answer a call with a readable sentence.
 
-    Patterns may contain ``*`` (``rea_*``), which OpenCode's wildcard matcher
+    Patterns may contain ``*`` (``*_search``), which OpenCode's wildcard matcher
     understands, so one rule covers a whole family without enumerating tools.
     """
     stored = rows(db, conversation_id)

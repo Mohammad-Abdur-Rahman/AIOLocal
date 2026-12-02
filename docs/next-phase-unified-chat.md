@@ -140,7 +140,7 @@ even when tool execution worked. The surfaces are therefore split:
 | Tool group | Executor | Why |
 | --- | --- | --- |
 | `read/grep/glob/edit/patch/write/bash`, skills, subagents | OpenCode (Code view only) | Permission model, diffs, codemode already exist |
-| REA families (19) | OpenCode via MCP, and AIO's own REA console | REA advertises its own tools; AIO only chooses families |
+| REA families (19) | AIO's own REA console only | REA is its own surface and is deliberately not exposed to OpenCode |
 | `document.*` (page text, regions, index) | AIO chat | Owned by `documents.py` |
 | `memory.*` (recall, outline) | AIO chat | Owned by `memory/` |
 | `image.generate`, knowledge search | AIO chat | Owned by `images.py`, `knowledge.py` |
@@ -184,7 +184,7 @@ updated_at)`. Written by `POST /api/v1/tools/state`, read by the plugin. Absent
 rows mean the group default.
 
 **UI (no clutter).** The Code view has one compact **Session tools** card under
-the embedded OpenCode frame. Its header shows `N of 5 groups on`; the card lists
+the embedded OpenCode frame. Its header shows `N of 4 groups on`; the card lists
 one checkbox row per group with a one-line description. A checkbox maps to
 `on` / `soft_off`. Tool names are matched by glob patterns in `tools.py`, and
 the most specific pattern wins, so `document_read` belongs to Documents rather
@@ -263,26 +263,10 @@ caches the answer for a few seconds. It never writes AIO state; the panel does.
 A lookup failure fails open (the tool runs), so a checklist problem cannot
 block work.
 
-**MCP.** `opencode.json` gains:
-
-```json
-"mcp": {
-  "servers": {
-    "rea": {
-      "type": "local",
-      "command": ["<data>\\tools\\node\\node-v24.22.2-win-x64\\node.exe",
-                  "<npm cache>\\_npx\\<hash>\\node_modules\\rea-agents\\scripts\\rea.mjs",
-                  "mcp"],
-      "environment": { "PATH": "<data>\\tools\\node\\node-v24.22.2-win-x64;…",
-                       "GHIDRA_INSTALL_DIR": "…",
-                       "REA_MCP_TOOL_FAMILIES": "native,enhanced,direct" }
-    }
-  }
-}
-```
-
-which matches `schema/src/mcp.ts:26-35`. Family changes are a config rewrite plus
-the existing file watcher — no restart.
+**MCP.** None. `opencode.json` writes no `mcp` section, and the Code view's
+checklist has no "Reverse engineering" group. REA is launched only from its own
+panel, in its own process, so OpenCode and REA never share a tool catalog or a
+model connection.
 
 ---
 

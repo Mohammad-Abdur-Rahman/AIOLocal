@@ -465,28 +465,6 @@ def rea_environment(
     return env
 
 
-def mcp_server_spec(settings, tools_dir, families: list[str] | None = None) -> dict | None:
-    """OpenCode's ``mcp`` entry for REA, or ``None`` when REA cannot start.
-
-    The caller decides whether to nest this under ``servers``: OpenCode 2.2.x
-    expects a flat map, 2.4 expects ``mcp.servers``.
-
-    Returning ``None`` matters: writing a server OpenCode cannot spawn would
-    leave a red MCP status in its UI for a feature the user never installed.
-    """
-    try:
-        command, _ = rea_command(settings, tools_dir)
-    except MCPError:
-        return None
-    if not command:
-        return None
-    return {
-        "type": "local",
-        "command": command,
-        "environment": rea_environment(settings, families, tools_dir),
-    }
-
-
 class ReverseEngineering:
     """Lifecycle + policy wrapper around :class:`MCPClient`."""
 

@@ -6,6 +6,16 @@ All notable changes to AIO Local are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.4.6] - 2026-12-02
+
+### Removed
+
+- **REA is no longer part of OpenCode.** The embedded Code session no longer
+  starts REA as an MCP server, the generated `opencode.json` contains no `mcp`
+  section, and the "Reverse engineering" tool group is gone from the Code view
+  checklist. REA remains a separate surface reached from its own panel; it and
+  OpenCode never share a process tree or tool catalog.
+
 ## [0.4.5] - 2026-12-01
 
 Separation pass: normal chat is a direct-model surface again, the Code view keeps

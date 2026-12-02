@@ -14,7 +14,7 @@ def test_defaults_are_on_except_search(tmp_path: Path):
     db = make_db(tmp_path)
     assert tools.state_for(db, "conv-1", "websearch") == tools.SOFT_OFF
     assert tools.state_for(db, "conv-1", "read") == tools.ON
-    assert tools.state_for(db, "conv-1", "rea_decompile") == tools.ON
+    assert tools.state_for(db, "conv-1", "document_read") == tools.ON
     assert tools.state_for(db, "conv-1", "something_unknown") == tools.ON
 
 
@@ -25,7 +25,8 @@ def test_patterns_map_tool_names_to_groups():
     assert tools.group_for("opencode_session_search") == "code"
     assert tools.group_for("websearch") == "search"
     assert tools.group_for("docs_search") == "search"
-    assert tools.group_for("rea_decompile") == "rea"
+    # REA is its own surface, not an OpenCode tool group.
+    assert tools.group_for("rea_decompile") == ""
     assert tools.group_for("document_read") == "documents"
     # Image generation is not in the checklist: OpenCode's model cannot produce
     # images, so the group would only promise something the surface cannot do.

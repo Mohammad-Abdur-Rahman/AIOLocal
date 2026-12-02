@@ -50,7 +50,13 @@ You are resuming a design task with no prior context. Read these points, then §
 There are effectively **one MCP server (REA)**, **one agent server (OpenCode)**, and **one model
 gateway (AIO `/v1`)** today — plus a history of spawning REA twice. The design goal is:
 
-> **One server (AIO) · one model gate · one memory · one UI · one tool catalog.**
+> **One server (AIO) · one model gate · one memory · one UI · one agent tool catalog.**
+
+"One tool catalog" means OpenCode is the only agent that owns file, shell and code tools and executes
+them. Chat has a separate, deliberately tiny **read-only** catalog (`memory_search`,
+`document_list`, `document_read`) so a vague chat message can reach saved memory or an attached PDF
+without delegating to OpenCode. It never exposes file, shell, code or REA tools, and OpenCode's own
+tool loop is untouched.
 
 The primary lever is the **model gate**. AIO's gateway is already the only path the model is reached
 through (both chat and OpenCode use `baseURL http://127.0.0.1:7317/v1`). It originally did **no**
@@ -665,7 +671,7 @@ Ordered by impact:
    fail fast) bounds the wait and the gateway answers `503 model_busy` when it expires. Tests:
    `tests/test_model_gate.py`.
 2. **Keep OpenCode as the one tool-using agent** and surface REA's tools into it with the **Option D
-   plugin proxy** so there is one catalog and one checklist. This preserves the 0.4.6 "no `mcp` key"
+   plugin proxy** so there is one agent catalog and one checklist. This preserves the 0.4.6 "no `mcp` key"
    contract and avoids both config branching and forked-SDK interop.
 3. **One REA process**, owned by AIO (`reverse.py`). The plugin never spawns REA.
 4. **One memory**: keep the gateway's memory/doc/KB injection (already mode-aware) and record REA

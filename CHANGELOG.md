@@ -8,6 +8,17 @@ All notable changes to AIO Local are recorded here. The format follows
 
 ### Added
 
+- **Chat can call local tools.** A vague question ("what did we decide about
+  the port?", "what does the pricing PDF say?") is no longer answered from
+  passive context alone. The chat model may call `memory_search`,
+  `document_list` and `document_read`; the gateway runs the call on a worker
+  thread, appends the result to the same streamed answer, and archives one
+  assistant message. Tools are on by default, switchable per message with the
+  composer's **Tools** checkbox and globally in Settings, and follow the same
+  per-conversation checklist as OpenCode (memory/documents groups). A server
+  that rejects tool definitions falls back to a normal answer, and the loop is
+  capped at three rounds. OpenCode requests never take this path (it sends its
+  own tool loop), so its behaviour is unchanged.
 - **One model slot.** The gateway now serialises every generation that reaches
   the local model: chat, the embedded OpenCode agent, document vision, task
   drafts, memory filing, knowledge enrichment and tree summaries take a single
@@ -33,6 +44,14 @@ All notable changes to AIO Local are recorded here. The format follows
   node instead of re-rendering the whole message on every frame, so text can be
   selected while an answer arrives. The view only follows the bottom while the
   reader is already there, and a "Latest" button returns when they scroll up.
+
+### Fixed
+
+- **Clean shutdown.** The knowledge worker was started but never stopped, and
+  the startup backfill/auto-start threads were not joined, so shutdown could
+  close SQLite while a background thread was still using it (a hard crash on
+  Windows). All background workers now stop and the startup threads are joined
+  before the database closes.
 
 ## [0.4.6] - 2026-12-02
 

@@ -190,6 +190,11 @@ def create_app(
         )
         app.state.ctx = ctx
         worker.start()
+        # Background startup helpers are joined before the database closes; a
+        # daemon thread that outlives shutdown would otherwise touch a closed
+        # SQLite connection (a hard crash on Windows, not a Python exception).
+        background_threads: list[threading.Thread] = []
+        shutting_down = threading.Event()
         # Upgrade path: conversations and documents stored before tree memory
         # existed enter their trees once, in the background, without blocking
         # startup. Re-running is a no-op because chunks are keyed.
@@ -199,7 +204,9 @@ def create_app(
             except Exception:
                 log.exception("tree backfill failed")
 
-        threading.Thread(target=_backfill_trees, name="tree-backfill", daemon=True).start()
+        backfill = threading.Thread(target=_backfill_trees, name="tree-backfill", daemon=True)
+        backfill.start()
+        background_threads.append(backfill)
         log.info("AIO Local %s started; data=%s", __version__, paths.data_dir)
 
         # Start OVMS in the background when models are already selected, unless an
@@ -234,16 +241,21 @@ def create_app(
             finally:
                 # Resuming after this point means a stopped server produces one
                 # clean failure, not a race on every launch.
+                if shutting_down.is_set():
+                    return
                 try:
                     documents.resume_pending()
                 except Exception:
                     log.exception("could not resume document jobs after startup")
 
-        threading.Thread(target=_auto_start_ovms, name="ovms-autostart", daemon=True).start()
+        autostart = threading.Thread(target=_auto_start_ovms, name="ovms-autostart", daemon=True)
+        autostart.start()
+        background_threads.append(autostart)
         try:
             yield
         finally:
             log.info("shutting down")
+            shutting_down.set()
             worker.stop()
             try:
                 code_ws.stop()
@@ -265,10 +277,23 @@ def create_app(
                 trees.stop()
             except Exception:
                 log.exception("failed to stop the memory tree builder")
+            for thread in background_threads:
+                if thread.is_alive():
+                    thread.join(timeout=5)
             try:
                 tasks.close()
             except Exception:
                 log.exception("failed to stop task drafting")
+            if kb_worker is not None:
+                try:
+                    kb_worker.stop(timeout=3.0)
+                except Exception:
+                    log.exception("failed to stop the knowledge worker")
+            if kb is not None:
+                try:
+                    kb.close()
+                except Exception:
+                    log.exception("failed to close the knowledge base")
             try:
                 models.stop_ovms()
             except Exception:

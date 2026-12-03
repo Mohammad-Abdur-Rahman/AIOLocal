@@ -449,6 +449,12 @@
           <p class="muted">OpenCode points at this app's gateway, so it uses the same local model and memory pipeline. The file contains the loopback token.</p>
           <code id="code-config-path" class="path-code">—</code>
           <p class="muted small">Log: <code id="code-log-path">—</code></p>
+          <div class="section-head tight" style="margin-top:14px">
+            <h2 style="font-size:1rem">Reverse engineering (REA)</h2>
+            <span id="code-rea-kb-state" class="tag">not built</span>
+          </div>
+          <p class="muted small">REA runs as an MCP server inside OpenCode, so the model can call its tools (inspect binaries, decompile, trace) directly. Build the knowledge base once so the model knows what each tool does; uncheck <strong>Reverse engineering (REA)</strong> in Session tools to disable it.</p>
+          <button id="code-rea-kb" class="btn ghost small" type="button">Build REA knowledge base</button>
         </div>
       </div>
 

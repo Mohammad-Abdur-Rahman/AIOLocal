@@ -6,6 +6,27 @@ All notable changes to AIO Local are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.4.8] - 2026-12-03
+
+### Added
+
+- **OpenCode can call REA tools.** REA is now registered as an MCP server in the
+  generated OpenCode config (`mcp.servers.rea`), so the embedded coding agent can
+  inspect binaries, decompile, trace and analyse artifacts directly instead of
+  sending the user to a separate panel. REA is a pure analysis server — it never
+  calls a model — so it adds no second consumer of the local model and cannot
+  race it. The server starts with OpenCode using the app's own Node and the
+  hot/cold catalog profile: five hot tools are registered at first and the model
+  loads the rest on demand with `rea_discover_tools`, so a local model is not
+  buried under 300+ tool schemas. The tools stay on OpenCode's native tool list
+  (not Code Mode), so every call passes through the Tools checklist. A new
+  **Build REA knowledge base** button (Code view → Provider config)
+  generates `rea-kb.md` from the live REA catalog; OpenCode loads it as ambient
+  instructions so the model knows what each tool does and the order to call them.
+  A new **Reverse engineering (REA)** checklist group disables the tools
+  end-to-end: unchecking it hides `rea_*` from the model (shift-click) or returns
+  a readable refusal when a call still arrives.
+
 ### Fixed
 
 - **The chat no longer sends people hunting for a “Code view”.** The system

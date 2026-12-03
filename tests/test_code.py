@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
 
@@ -71,3 +72,69 @@ def test_portable_copy_beats_a_broken_path_shim(tmp_path: Path, monkeypatch):
     portable.write_bytes(b"MZstub")
 
     assert workspace.executable() == str(portable)
+
+
+def test_render_rea_kb_lists_tools_and_workflow():
+    from aiolocal.code import render_rea_kb
+
+    tools = [
+        {"name": "binary_overview", "description": "Report format and entry points."},
+        {"name": "list_procedures", "description": "List procedures."},
+        {"name": "decompile_all", "description": "Decompile everything."},
+    ]
+    kb = render_rea_kb(tools)
+    assert kb.startswith("# REA (Reverse Engineering) tool guide")
+    assert "`rea_binary_overview`" in kb
+    assert "`rea_decompile_all`" in kb
+    # The workflow and family sections are present.
+    assert "How to approach a reverse-engineering task" in kb
+    assert "Tool families" in kb
+
+
+def test_write_config_registers_rea_mcp_server(tmp_path: Path, monkeypatch):
+    workspace = _workspace(tmp_path, monkeypatch, lambda name: None)
+
+    # A REA command that resolves without touching the real package.
+    monkeypatch.setattr(
+        "aiolocal.reverse.rea_command",
+        lambda settings, tools_dir: (["node", "rea.mjs", "mcp"], "rea test"),
+    )
+    monkeypatch.setattr(
+        "aiolocal.reverse.rea_environment",
+        lambda settings, families=None, tools_dir=None: {"GHIDRA_HOME": "G"},
+    )
+
+    path = workspace.write_config()
+    config = json.loads(path.read_text(encoding="utf-8"))
+
+    server = config["mcp"]["servers"]["rea"]
+    assert server["type"] == "local"
+    assert server["command"] == ["node", "rea.mjs", "mcp"]
+    # Native tools keep every call on the checklist hook.
+    assert server["codemode"] is False
+    # Hot/cold keeps the initial catalog small for a local model.
+    assert server["environment"]["REA_MCP_TOOL_CATALOG_PROFILE"] == "hot-cold"
+    assert server["environment"]["REA_MCP_OUTPUT_SCHEMA_PROFILE"] == "compact"
+
+
+def test_status_reports_whether_the_rea_kb_exists(tmp_path: Path, monkeypatch):
+    workspace = _workspace(tmp_path, monkeypatch, lambda name: None)
+    assert workspace.status()["rea_kb"]["built"] is False
+
+    kb = workspace.paths.config_dir / "rea-kb.md"
+    kb.write_text("# guide", encoding="utf-8")
+    status = workspace.status()["rea_kb"]
+    assert status["built"] is True
+    assert status["bytes"] == 7
+
+
+def test_write_config_omits_rea_when_command_unavailable(tmp_path: Path, monkeypatch):
+    workspace = _workspace(tmp_path, monkeypatch, lambda name: None)
+
+    def _boom(settings, tools_dir):
+        raise RuntimeError("no node")
+
+    monkeypatch.setattr("aiolocal.reverse.rea_command", _boom)
+
+    config = json.loads(workspace.write_config().read_text(encoding="utf-8"))
+    assert "mcp" not in config

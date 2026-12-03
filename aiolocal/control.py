@@ -1306,6 +1306,33 @@ async def code_write_config(request: Request):
     }
 
 
+@router.post("/code/rea-kb")
+async def code_rea_kb(request: Request):
+    """Regenerate the REA knowledge base OpenCode reads before RE tasks.
+
+    Connects to REA, reads its live tool catalog and writes ``rea-kb.md`` in
+    the app config folder. OpenCode loads that file as ambient instructions, so
+    the model knows what each REA tool does. Never calls the local model.
+    """
+    ctx: AppContext = request.app.state.ctx
+    if not ctx.code_ws:
+        return _err(503, "the code workspace is not available", "code_unavailable")
+    from starlette.concurrency import run_in_threadpool
+
+    result = await run_in_threadpool(ctx.code_ws.refresh_rea_kb)
+    if not result.get("ok"):
+        return _fail(
+            400,
+            RuntimeError(result.get("error", "REA is not available")),
+            "building the REA knowledge base",
+            "REA could not be reached. Start REA in the Reverse engineering view, then try again.",
+            "rea_error",
+        )
+    # Regenerate the OpenCode config so it picks up the new instructions path.
+    ctx.code_ws.write_config()
+    return {"ok": True, "path": result["path"], "tools": result["tools"]}
+
+
 @router.get("/code/files")
 async def code_file_browser(request: Request, limit: int = 800):
     ctx: AppContext = request.app.state.ctx

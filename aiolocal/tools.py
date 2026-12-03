@@ -132,6 +132,21 @@ GROUPS: tuple[Group, ...] = (
         description="Read the analysed pages of attached documents.",
         patterns=("document_*",),
     ),
+    Group(
+        name="rea",
+        label="Reverse engineering (REA)",
+        description=(
+            "REA tools inside OpenCode: inspect binaries, decompile, trace and "
+            "analyse artifacts. The server starts with OpenCode and exposes a "
+            "large catalog; turn this off to hide it from the model."
+        ),
+        # OpenCode flattens an MCP tool to ``<namespace>_<tool>`` and REA's own
+        # tool names already contain underscores, so the wire name is
+        # ``rea_<tool>``. The bare ``rea`` pattern also covers the Code Mode
+        # namespace form.
+        patterns=("rea_*", "rea"),
+        default=ON,
+    ),
 )
 
 GROUP_NAMES = tuple(group.name for group in GROUPS)

@@ -2543,6 +2543,15 @@
     $("#code-workspace").value = status.workspace || "";
     $("#code-config-path").textContent = status.config_path || "—";
     $("#code-log-path").textContent = status.log || "—";
+    const reaKb = status.rea_kb || {};
+    const reaBadge = $("#code-rea-kb-state");
+    if (reaKb.built) {
+      reaBadge.textContent = "built";
+      reaBadge.className = "tag ok";
+    } else {
+      reaBadge.textContent = "not built";
+      reaBadge.className = "tag";
+    }
     $("#code-start").disabled = !status.installed || status.running;
     $("#code-stop").disabled = !status.running;
     state.codeSession = status.session || "";
@@ -2760,6 +2769,26 @@
       const result = await api("/code/config", { method: "POST" });
       toast(`Provider config written to ${result.path}`);
     } catch (err) { toast(err.message, true); }
+  }
+
+  async function buildReaKb() {
+    const btn = $("#code-rea-kb");
+    const badge = $("#code-rea-kb-state");
+    btn.disabled = true;
+    badge.textContent = "building…";
+    badge.className = "tag warn";
+    try {
+      const result = await api("/code/rea-kb", { method: "POST" });
+      badge.textContent = `${result.tools} tools`;
+      badge.className = "tag ok";
+      toast(`REA knowledge base built (${result.tools} tools). Restart OpenCode to load it.`);
+    } catch (err) {
+      badge.textContent = "failed";
+      badge.className = "tag err";
+      toast(err.message, true);
+    } finally {
+      btn.disabled = false;
+    }
   }
 
   /* ------------------------------------------------------------ reverse engineering */
@@ -3517,6 +3546,7 @@
     $("#code-start").addEventListener("click", startCodeServer);
     $("#code-stop").addEventListener("click", stopCodeServer);
     $("#code-config").addEventListener("click", writeCodeConfig);
+    $("#code-rea-kb").addEventListener("click", buildReaKb);
     $("#code-set-workspace").addEventListener("click", setCodeWorkspace);
     $("#code-refresh").addEventListener("click", refreshCodeFiles);
     $("#code-file-list").addEventListener("click", (event) => {

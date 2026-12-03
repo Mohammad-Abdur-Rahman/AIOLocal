@@ -25,8 +25,9 @@ def test_patterns_map_tool_names_to_groups():
     assert tools.group_for("opencode_session_search") == "code"
     assert tools.group_for("websearch") == "search"
     assert tools.group_for("docs_search") == "search"
-    # REA is its own surface, not an OpenCode tool group.
-    assert tools.group_for("rea_decompile") == ""
+    # REA rides inside OpenCode as MCP tools named rea_<tool>.
+    assert tools.group_for("rea_decompile") == "rea"
+    assert tools.group_for("rea_binary_overview") == "rea"
     assert tools.group_for("document_read") == "documents"
     # Image generation is not in the checklist: OpenCode's model cannot produce
     # images, so the group would only promise something the surface cannot do.
@@ -72,6 +73,7 @@ def test_set_state_rejects_unknown_group_and_state(tmp_path: Path):
 
 def test_refusal_names_the_group(tmp_path: Path):
     assert "Web search is turned off" in tools.refusal("websearch")
+    assert "Reverse engineering (REA) is turned off" in tools.refusal("rea_decompile")
     assert "This tool is turned off" in tools.refusal("unknown_tool")
 
 

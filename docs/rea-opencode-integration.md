@@ -126,6 +126,23 @@ read-only tools (§2 of `next-phase-unified-chat.md`) remove the need to route c
 future requirement is "one OS process", the only honest path is option 3, with the reimplementation
 cost accepted explicitly.
 
+**Update (2026-12-03) — REA is now an OpenCode MCP server.** The "no static `mcp` in
+`opencode.json`" contract above is deliberately superseded for REA. `CodeWorkspace.write_config`
+now emits `mcp.servers.rea` (`type: local`, the app's bundled Node on PATH via `_env`, hot/cold
+catalog + compact schemas) whenever REA's command resolves, so the OpenCode agent calls
+`rea_<tool>` directly. Hot/cold registers five tools at first (`open_binary`, `binary_session`,
+`discover_tools`, `get_evidence_bundle`, `close_binary`); the model loads the rest with
+`rea_discover_tools`, and REA sends `notifications/tools/list_changed`, which OpenCode's MCP client
+re-lists (verified on the installed 2.2.5 binary and against a live REA server). The server sets
+`codemode: false` so the tools stay native: a local model calls them directly and every call goes
+through the AIO checklist hook. This does **not** add a second REA process in normal use: OpenCode
+spawns the one REA server as its MCP child, and
+the Reverse engineering view's manual Start reuses the same package. REA never calls a model (no
+OpenAI/Anthropic URLs in its source), so it is not a second consumer of the model gate. The
+checklist gains a `rea` group (`rea_*`, `rea`) so unchecking it hides the tools or refuses calls
+with one readable sentence. `POST /api/v1/code/rea-kb` builds `rea-kb.md` from the live catalog;
+OpenCode loads it via `instructions`, and the file explains the two-stage discovery flow.
+
 **Still unverified (would need a live 2.2.5 probe):** whether `ctx.tool.transform` exists on the
 installed 2.2.5 binary (2.4.1 reference only; `ctx.websearch.transform` is already used on 2.2.5).
 

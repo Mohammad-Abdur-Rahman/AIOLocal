@@ -27,6 +27,7 @@ from .errors import safe_failure
 from .llm import validate_base_url
 from .memory import store, tree
 from .memory.retrieve import retrieve
+from .reverse import MCPError
 from .security import valid_id
 router = APIRouter(prefix="/api/v1")
 
@@ -1495,6 +1496,11 @@ async def re_call(request: Request):
         from starlette.concurrency import run_in_threadpool
 
         result = await run_in_threadpool(ctx.reverse.call, name, arguments)
+    except MCPError as exc:
+        # The MCP server's own message is the useful one (bad path, missing
+        # provider, invalid argument). It is not a Python stack trace, so the
+        # model can correct the call instead of guessing.
+        return _err(400, str(exc)[:800] or "the REA tool call failed", "re_tool_error")
     except Exception as exc:
         return _fail(
             400,

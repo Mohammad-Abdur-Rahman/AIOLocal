@@ -6,6 +6,34 @@ All notable changes to AIO Local are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.4.9] - 2026-12-03
+
+### Changed
+
+- **REA now reaches OpenCode through one proxy tool, not the MCP catalog.**
+  The 0.4.8 `mcp.servers.rea` registration exposed a catalog that is far too
+  large for the local 8k-token model (274 tools, ~200k tokens), and hot/cold
+  discovery could not register newly discovered tools mid-session. The AIO
+  plugin now adds a single native `rea` tool that forwards `{tool, arguments}`
+  to AIO's existing `/api/v1/re/call`, so any REA tool is callable without
+  catalog discovery. `{action:"tools", query}` lists matching names on demand.
+  The proxy starts AIO's one REA process on first use, keeps every call on the
+  Tools checklist, and compacts the 16–42 KB evidence envelope before it reaches
+  the model. The generated config no longer contains an `mcp` key.
+- **The embedded agent gets a code prompt.** A request that carries tools is
+  assembled with the Code-view system prompt instead of the chat prompt that
+  says the model has no file, shell or REA tools. The provider also sends
+  `x-aio-mode: code`, so the correct prompt is used even without the heuristic.
+- **The REA knowledge base is now compact.** `rea-kb.md` teaches the proxy,
+  the common PE/Electron/JavaScript/Android tools and the Ghidra boundary in
+  under 4 KB, so it fits next to the tool schemas.
+
+### Fixed
+
+- REA tool errors now return the MCP server's message (for example a bad path
+  or `provider_unavailable`) instead of a generic failure, so the model can
+  correct the call.
+
 ## [0.4.8] - 2026-12-03
 
 ### Added

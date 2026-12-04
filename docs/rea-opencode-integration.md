@@ -146,6 +146,28 @@ OpenCode loads it via `instructions`, and the file explains the two-stage discov
 **Still unverified (would need a live 2.2.5 probe):** whether `ctx.tool.transform` exists on the
 installed 2.2.5 binary (2.4.1 reference only; `ctx.websearch.transform` is already used on 2.2.5).
 
+**Update (2026-12-03, later) — the MCP catalog is replaced by one proxy tool.** The 0.4.8 MCP
+registration was measured against the real model: the local model's context is **8192 tokens**, the
+full REA catalog is 274 tools / ~804 KB (~201k tokens), and the hot/cold initial list is still
+~3k tokens. More importantly, `rea_discover_tools` did not make newly discovered tools visible to
+OpenCode mid-session (`No tool named "rea_inspect_desktop_application" is currently available`). The
+generated config therefore **no longer contains an `mcp` key**. `AIO_PLUGIN_SOURCE` registers one
+native tool, `rea`, with `options.codemode: false`, a small raw JSON Schema, and an execute function
+that:
+
+- `{action:"tools", query, limit}` → `GET /api/v1/re/tools`, filtered to name + short description;
+- `{action:"status"}` → `GET /api/v1/re/status`;
+- `{action:"call", tool, arguments}` → `POST /api/v1/re/call`, after starting AIO's single REA
+  process on demand (`GET /re/status`, then `POST /re/start`).
+
+The proxy strips an optional `rea_` prefix, accepts `arguments` as an object or a JSON string,
+restarts REA once if the process died, and compacts the evidence envelope (16–42 KB) to the subject,
+summary, checks, limitations, unknowns and evidence id before it reaches the model. The checklist
+`rea` group (`rea_*`, `rea`) still gates it. Because OpenCode's system prompt is dropped by the AIO
+gateway, the proxy's tool description and the compact `rea-kb.md` carry the usage guidance; the
+gateway now assembles a Code-view prompt when a request carries `tools`, and `write_config` sends
+`x-aio-mode: code` as a provider header.
+
 ---
 
 ## 2. System A — OpenCode internals (reference 2.4.1; installed 2.2.5)

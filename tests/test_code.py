@@ -74,7 +74,7 @@ def test_portable_copy_beats_a_broken_path_shim(tmp_path: Path, monkeypatch):
     assert workspace.executable() == str(portable)
 
 
-def test_render_rea_kb_lists_tools_and_workflow():
+def test_render_rea_kb_is_compact_and_teaches_the_proxy():
     from aiolocal.code import render_rea_kb
 
     tools = [
@@ -84,37 +84,36 @@ def test_render_rea_kb_lists_tools_and_workflow():
     ]
     kb = render_rea_kb(tools)
     assert kb.startswith("# REA (Reverse Engineering) tool guide")
-    assert "`rea_binary_overview`" in kb
-    assert "`rea_decompile_all`" in kb
+    assert "`rea` tool" in kb
+    assert "open_binary" in kb
+    assert "analyze_javascript_application" in kb
     # The workflow and family sections are present.
     assert "How to approach a reverse-engineering task" in kb
     assert "Tool families" in kb
+    assert "This REA build reports 3 tools" in kb
+    # It must fit a local model's 8k context next to the tool schemas.
+    assert len(kb) < 4000
 
 
-def test_write_config_registers_rea_mcp_server(tmp_path: Path, monkeypatch):
+def test_write_config_uses_one_rea_proxy_tool(tmp_path: Path, monkeypatch):
     workspace = _workspace(tmp_path, monkeypatch, lambda name: None)
-
-    # A REA command that resolves without touching the real package.
-    monkeypatch.setattr(
-        "aiolocal.reverse.rea_command",
-        lambda settings, tools_dir: (["node", "rea.mjs", "mcp"], "rea test"),
-    )
-    monkeypatch.setattr(
-        "aiolocal.reverse.rea_environment",
-        lambda settings, families=None, tools_dir=None: {"GHIDRA_HOME": "G"},
-    )
-
     path = workspace.write_config()
     config = json.loads(path.read_text(encoding="utf-8"))
 
-    server = config["mcp"]["servers"]["rea"]
-    assert server["type"] == "local"
-    assert server["command"] == ["node", "rea.mjs", "mcp"]
-    # Native tools keep every call on the checklist hook.
-    assert server["codemode"] is False
-    # Hot/cold keeps the initial catalog small for a local model.
-    assert server["environment"]["REA_MCP_TOOL_CATALOG_PROFILE"] == "hot-cold"
-    assert server["environment"]["REA_MCP_OUTPUT_SCHEMA_PROFILE"] == "compact"
+    # The full MCP catalog is too large for a local model, so the generated
+    # config does not register it. One proxy tool reaches AIO's REA process.
+    assert "mcp" not in config
+    assert config["provider"]["aiolocal"]["headers"]["x-aio-mode"] == "code"
+
+    source = (workspace.paths.config_dir / "aio-plugin" / "server.js").read_text(
+        encoding="utf-8"
+    )
+    assert 'name: "rea"' in source
+    assert "ctx.tool.transform" in source
+    assert "/api/v1/re/call" in source
+    assert "/api/v1/re/start" in source
+    assert "codemode: false" in source
+    assert "compactResult" in source
 
 
 def test_status_reports_whether_the_rea_kb_exists(tmp_path: Path, monkeypatch):

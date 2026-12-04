@@ -76,8 +76,8 @@ def test_provider_config_points_at_the_app_gateway(tmp_path: Path):
     assert "http://127.0.0.1:8000" not in text
 
 
-def test_config_registers_rea_as_an_mcp_server(tmp_path: Path):
-    """REA is registered as an MCP server so OpenCode can call its tools directly."""
+def test_config_uses_one_rea_proxy_instead_of_the_mcp_catalog(tmp_path: Path):
+    """A single proxy tool replaces the MCP catalog that overflows an 8k model."""
     paths = Paths.create(tmp_path / "data")
     store = SettingsStore(paths)
     store.save(Settings())
@@ -86,15 +86,13 @@ def test_config_registers_rea_as_an_mcp_server(tmp_path: Path):
     path = workspace.write_config()
     config = json.loads(path.read_text(encoding="utf-8"))
 
-    server = config["mcp"]["servers"]["rea"]
-    assert server["type"] == "local"
-    assert server["command"]
-    # Native tools keep every call on the checklist hook.
-    assert server["codemode"] is False
-    # The hot/cold profile keeps the initial catalog small for a local model;
-    # OpenCode refreshes on notifications/tools/list_changed after discovery.
-    assert server["environment"]["REA_MCP_TOOL_CATALOG_PROFILE"] == "hot-cold"
-    assert server["environment"]["REA_MCP_OUTPUT_SCHEMA_PROFILE"] == "compact"
+    assert "mcp" not in config
+    # The gateway assembles a code prompt for the embedded agent.
+    assert config["provider"]["aiolocal"]["headers"]["x-aio-mode"] == "code"
+    source = (paths.config_dir / "aio-plugin" / "server.js").read_text(encoding="utf-8")
+    assert 'name: "rea"' in source
+    assert "ctx.tool.transform" in source
+    assert "/api/v1/re/call" in source
     # No knowledge base has been built in this temp config yet.
     assert "instructions" not in config
 
@@ -116,6 +114,10 @@ def test_config_installs_the_checklist_plugin_with_loopback_options(tmp_path: Pa
     assert "ctx.session.get({ sessionID })" in source
     assert '"X-AIO-Token": apiKey' in source
     assert "ctx.tool.Error" not in source
+    # REA is one native proxy tool; the checklist hook still gates it.
+    assert 'name: "rea"' in source
+    assert "ctx.tool.transform" in source
+    assert "/api/v1/re/call" in source
     # Search is proxied to AIO so both surfaces use one backend.
     assert "ctx.websearch.transform" in source
     assert "/api/v1/web/search" in source

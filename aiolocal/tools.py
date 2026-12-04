@@ -136,14 +136,12 @@ GROUPS: tuple[Group, ...] = (
         name="rea",
         label="Reverse engineering (REA)",
         description=(
-            "REA tools inside OpenCode: inspect binaries, decompile, trace and "
-            "analyse artifacts. The server starts with OpenCode and exposes a "
-            "large catalog; turn this off to hide it from the model."
+            "REA inside OpenCode: inspect binaries, decompile, trace and analyse "
+            "artifacts through the one rea tool. Turn this off to refuse REA "
+            "calls with a readable message."
         ),
-        # OpenCode flattens an MCP tool to ``<namespace>_<tool>`` and REA's own
-        # tool names already contain underscores, so the wire name is
-        # ``rea_<tool>``. The bare ``rea`` pattern also covers the Code Mode
-        # namespace form.
+        # OpenCode's plugin adds one proxy tool named ``rea``; the ``rea_*``
+        # patterns are kept for a direct MCP registration or a future client.
         patterns=("rea_*", "rea"),
         default=ON,
     ),

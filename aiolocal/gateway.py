@@ -650,9 +650,20 @@ async def _prepare(
         document_ids=store.conversation_documents(ctx.db, conversation_id),
     )
 
-    mode = str(request.headers.get("x-aio-mode") or "chat").lower()
+    mode = str(request.headers.get("x-aio-mode") or "").lower()
+    # A tool-capable client (the embedded OpenCode agent) sends `tools`; the
+    # chat prompt says the model has no tools, which is false there. The browser
+    # chat uses x-aio-tools for AIO's own read-only calls, so it keeps chat mode.
+    if not mode and body.get("tools") and headers.get("x-aio-tools") != "1":
+        mode = "code"
     if mode not in ("chat", "code", "document", "re", "medical"):
         mode = "chat"
+    log.debug(
+        "mode=%s tools=%d conversation=%s",
+        mode,
+        len(body.get("tools") or []),
+        conversation_id,
+    )
 
     overflow: dict = {}
     try:

@@ -90,6 +90,34 @@ def test_code_workspace_prompt_conversation_still_works(env, fake_opencode):
     assert any(path.endswith("/prompt") for path in state["paths"])
 
 
+def test_a_tool_capable_client_gets_the_code_prompt(env):
+    """The embedded OpenCode agent sends tools, so it must not be told it has none."""
+    response = env["client"].post(
+        "/v1/chat/completions",
+        headers=hdr(env),
+        json={
+            "model": "fake-model",
+            "messages": [{"role": "user", "content": "list the files"}],
+            "tools": [
+                {
+                    "type": "function",
+                    "function": {
+                        "name": "read",
+                        "description": "Read a file",
+                        "parameters": {"type": "object", "properties": {}},
+                    },
+                }
+            ],
+        },
+    )
+
+    assert response.status_code == 200, response.text
+    system = env["upstream"]["last"]["messages"][0]["content"]
+    assert "no REA tool of your own" not in system
+    assert "REA tool is available" in system
+    assert "Read the existing code" in system
+
+
 def test_the_old_code_header_no_longer_delegates_chat(env, fake_opencode):
     """Chat is separate from Code: the old header must not route a turn away."""
     workspace, state = fake_opencode

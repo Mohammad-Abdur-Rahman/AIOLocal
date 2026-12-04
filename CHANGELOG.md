@@ -34,6 +34,19 @@ All notable changes to AIO Local are recorded here. The format follows
   or `provider_unavailable`) instead of a generic failure, so the model can
   correct the call.
 
+### Security
+
+- **The strict index line regex is linear on hostile input.** The topic and
+  pages groups ended in an ambiguous whitespace repetition, so a pasted line of
+  spaces or tabs could make matching take polynomial time (CodeQL
+  `py/polynomial-redos`). Both groups now end on a non-space, and the page list
+  only accepts whitespace between page tokens.
+- **Error responses never stringify an exception.** REA's JSON-RPC error is
+  returned as data, so the model still gets the server's actionable message
+  while transport failures and tool-state errors use a curated line (CodeQL
+  `py/stack-trace-exposure`). The REA status response logs the exception and
+  shows a fixed line instead of the exception text.
+
 ## [0.4.8] - 2026-12-03
 
 ### Added

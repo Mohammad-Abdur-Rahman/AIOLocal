@@ -1410,7 +1410,13 @@ async def tools_set_state(request: Request):
     try:
         tools.set_state(ctx.db, conversation, group, body.get("state"))
     except tools.ToolsError as exc:
-        return _err(400, str(exc), "invalid_state")
+        return _fail(
+            400,
+            exc,
+            "changing a tool",
+            "The tool state was rejected. Use on, soft_off or hard_off and a known group.",
+            "invalid_state",
+        )
     from starlette.concurrency import run_in_threadpool
 
     await run_in_threadpool(_sync_code_permissions, ctx, conversation)
@@ -1495,12 +1501,18 @@ async def re_call(request: Request):
     try:
         from starlette.concurrency import run_in_threadpool
 
-        result = await run_in_threadpool(ctx.reverse.call, name, arguments)
+        result, tool_error = await run_in_threadpool(
+            ctx.reverse.call_safe, name, arguments
+        )
     except MCPError as exc:
-        # The MCP server's own message is the useful one (bad path, missing
-        # provider, invalid argument). It is not a Python stack trace, so the
-        # model can correct the call instead of guessing.
-        return _err(400, str(exc)[:800] or "the REA tool call failed", "re_tool_error")
+        # Transport failures are logged; the client gets a fixed message.
+        return _fail(
+            400,
+            exc,
+            "calling an REA tool",
+            "REA is not available or did not answer. Check that REA is installed, then try again.",
+            "re_tool_error",
+        )
     except Exception as exc:
         return _fail(
             400,
@@ -1509,6 +1521,11 @@ async def re_call(request: Request):
             "The REA tool call failed. Check the tool arguments and the app log.",
             "re_error",
         )
+    if tool_error:
+        # The MCP server's own message is the useful one (bad path, missing
+        # provider, invalid argument). It comes from its JSON response, not a
+        # Python traceback, so the model can correct the call.
+        return _err(400, tool_error[:800] or "the REA tool call failed", "re_tool_error")
     return {"ok": True, "result": result}
 
 

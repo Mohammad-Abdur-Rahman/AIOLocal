@@ -25,6 +25,7 @@ from collections import deque
 from pathlib import Path
 
 from .code import check_rea_node
+from .errors import safe_failure
 
 PROTOCOL_VERSION = "2025-06-18"
 MAX_ARGS_BYTES = 24 * 1024
@@ -153,6 +154,21 @@ class MCPClient:
         self._write({"jsonrpc": "2.0", "method": method, "params": params})
 
     def _request(self, method: str, params: dict, timeout: float = 180.0) -> object:
+        result, error = self._request_raw(method, params, timeout)
+        if error:
+            raise MCPError(error)
+        return result
+
+    def _request_raw(
+        self, method: str, params: dict, timeout: float = 180.0
+    ) -> tuple[object, str]:
+        """Return ``(result, error_message)``; transport failures still raise.
+
+        A JSON-RPC error is returned as data so a caller that shows the server's
+        message to the model does not have to stringify a caught exception
+        (CodeQL ``py/stack-trace-exposure``). The message comes from the server's
+        JSON response, not from a Python traceback.
+        """
         with self._lock:
             request_id = self._next_id
             self._next_id += 1
@@ -168,8 +184,8 @@ class MCPClient:
                     f"REA did not answer {method} within {int(timeout)}s{detail}"
                 )
             if "error" in slot:
-                raise MCPError(str(slot["error"]))
-            return slot.get("result")
+                return None, str(slot["error"])
+            return slot.get("result"), ""
         finally:
             self._pending.pop(request_id, None)
 
@@ -237,16 +253,27 @@ class MCPClient:
         return out
 
     def call_tool(self, name: str, arguments: dict, timeout: float = 180.0) -> dict:
+        result, error = self.call_tool_safe(name, arguments, timeout)
+        if error:
+            raise MCPError(error)
+        return result or {}
+
+    def call_tool_safe(
+        self, name: str, arguments: dict, timeout: float = 180.0
+    ) -> tuple[dict | None, str]:
+        """Run a tool, returning a tool error as data instead of raising."""
         if not TOOL_NAME_RE.fullmatch(name or ""):
-            raise MCPError("invalid tool name")
+            return None, "invalid tool name"
         if not isinstance(arguments, dict):
-            raise MCPError("arguments must be a JSON object")
+            return None, "arguments must be a JSON object"
         encoded = json.dumps(arguments, ensure_ascii=False)
         if len(encoded.encode("utf-8")) > MAX_ARGS_BYTES:
-            raise MCPError("arguments are too large")
-        result = self._request(
+            return None, "arguments are too large"
+        result, error = self._request_raw(
             "tools/call", {"name": name, "arguments": arguments}, timeout=timeout
         )
+        if error:
+            return None, error
         text_parts: list[str] = []
         truncated = False
         if isinstance(result, dict):
@@ -270,7 +297,7 @@ class MCPClient:
             "text": text,
             "truncated": truncated,
             "raw": result if not truncated else None,
-        }
+        }, ""
 
 
 def portable_node(tools_dir) -> Path | None:
@@ -517,7 +544,13 @@ class ReverseEngineering:
             command, display = self._command()
             command_error = ""
         except MCPError as exc:
-            command, display, command_error = [], "", str(exc)
+            command, display = [], ""
+            # Log the detail; the status response carries a curated line.
+            command_error = safe_failure(
+                exc,
+                "resolving the REA command",
+                "REA is not installed or its command could not be resolved.",
+            )
         client = self.client
         return {
             "node_version": node_version or "",
@@ -546,7 +579,10 @@ class ReverseEngineering:
                 result = client.start(timeout=240.0)
             except Exception as exc:
                 client.stop()
-                self._last_error = f"{type(exc).__name__}: {exc}"[:800]
+                # Log the detail; the status response carries a curated line.
+                self._last_error = safe_failure(
+                    exc, "starting REA", "REA did not start. Check the app log."
+                )
                 raise
             self.client = client
             self._last_error = ""
@@ -579,6 +615,14 @@ class ReverseEngineering:
             raise MCPError("REA is not running")
         arguments = normalise_tool_arguments(name, arguments)
         return client.call_tool(name, arguments)
+
+    def call_safe(self, name: str, arguments: dict) -> tuple[dict | None, str]:
+        """Like :meth:`call`, but a tool error is returned as data."""
+        client = self.client
+        if not client or not client.running():
+            return None, "REA is not running"
+        arguments = normalise_tool_arguments(name, arguments)
+        return client.call_tool_safe(name, arguments)
 
 
 def normalise_tool_arguments(name: str, arguments: dict) -> dict:

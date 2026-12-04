@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import re
+import time
 from pathlib import Path
 
 from aiolocal.config import Paths, Settings, SettingsStore
@@ -52,6 +53,30 @@ def test_bulk_task_still_detected_for_large_documents():
     )
     # A plain question about a big document stays a chat turn.
     assert not looks_like_bulk_task("What is on page 40?", total_pages=200)
+
+
+def test_strict_line_regex_stays_linear_on_hostile_input():
+    """A pasted line must not let the index regex take polynomial time.
+
+    CodeQL ``py/polynomial-redos`` flagged the old shape: the topic and pages
+    groups both ended in an ambiguous whitespace repetition. These inputs are
+    the exact shapes from the alert (spaces and tabs); the old regex needed
+    minutes for 200k characters, the current one is milliseconds.
+    """
+    from aiolocal.tasks import _STRICT_LINE_RE
+
+    match = _STRICT_LINE_RE.match("Algebra: 3, 5")
+    assert match is not None
+    assert match.group("topic") == "Algebra"
+    assert match.group("pages") == "3, 5"
+    for text in (
+        "a" + " " * 200_000,
+        "a" + " " * 200_000 + ": 3",
+        "a:0" + "\t" * 200_000,
+    ):
+        start = time.perf_counter()
+        _STRICT_LINE_RE.match(text)
+        assert time.perf_counter() - start < 1.0
 
 
 def test_strict_index_requires_exhaustive_wording_and_topics():

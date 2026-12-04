@@ -1403,8 +1403,8 @@ def _join_chunks(chunks: list[str]) -> str:
 # "Algebra: 3, 5, 7" and "Algebra: 3" are both accepted; a bare number is not,
 # because it carries no topic and would silently drop the page.
 _STRICT_LINE_RE = re.compile(
-    r"^\s*(?:\d+[.)]\s*)?(?P<topic>.+?)\s*[:=\u2014]\s*"
-    r"(?P<pages>[0-9][0-9,\s\u2013-]*)\s*$"
+    r"^\s*(?:\d+[.)]\s*)?(?P<topic>\S(?:.*?\S)?)\s*[:=\u2014]\s*"
+    r"(?P<pages>[0-9][0-9,\u2013-]*(?:\s+[0-9,\u2013-]+)*)\s*$"
 )
 
 # Words a model uses when it cannot place a page. These are not topics: in the

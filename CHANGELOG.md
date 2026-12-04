@@ -6,7 +6,7 @@ All notable changes to AIO Local are recorded here. The format follows
 
 ## [Unreleased]
 
-## [0.4.9] - 2026-12-03
+## [0.4.9] - 2026-12-04
 
 ### Changed
 
@@ -46,6 +46,15 @@ All notable changes to AIO Local are recorded here. The format follows
   while transport failures and tool-state errors use a curated line (CodeQL
   `py/stack-trace-exposure`). The REA status response logs the exception and
   shows a fixed line instead of the exception text.
+
+### Documentation
+
+- README now leads with the sidebar icon, a UI preview, feature badges (Intel-only,
+  100% local, OpenVINO, REA, image generation, inpainting, GIMP plugin), and a
+  third-party acknowledgements table covering MinerU, Docling, RAPTOR, REA,
+  OpenCode, OpenVINO/OVMS, GIMP, PhotoGIMP and KaTeX.
+- `NOTICE` gained MinerU and RAPTOR entries, model-weight notes and a
+  no-affiliation statement. `pyproject.toml` now reports the released version.
 
 ## [0.4.8] - 2026-12-03
 

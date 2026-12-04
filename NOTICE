@@ -17,9 +17,12 @@ before any public release.
 | REA (`rea-agents`) | MIT | separate process; MCP stdio client in `aiolocal/reverse.py` |
 | Node.js | MIT | portable copy installed under `data/tools/node`; used by REA/npx |
 | Python 3.12 (private) | PSF-2.0 | portable copy installed under `data/tools/python`; runs the GIMP plugin |
-| Docling | MIT | optional PDF conversion; `aiolocal/knowledge.py` |
+| Docling | MIT | optional PDF conversion; `aiolocal/knowledge.py` imports its JSON export |
+| MinerU | Apache-2.0 plus MinerU's additional terms | optional PDF/document conversion; `aiolocal/extract.py` imports its `content_list.json` / `middle.json`. Not bundled, modified or served by AIO Local |
+| RAPTOR | MIT | design inspiration only. AIO Local's append-only memory tree is an independent implementation and contains no RAPTOR code, UMAP or Gaussian-mixture clustering |
 | GIMP | GPL-3.0 | separate process; native dock in `aiolocal/gimp.py` |
 | OpenVINO AI plugins for GIMP | Apache-2.0 (verify) | separate process |
+| PhotoGIMP | GPL-3.0 | optional layout pack, downloaded from the official release; not bundled |
 
 ## Models (downloaded by the user, not distributed here)
 
@@ -44,11 +47,28 @@ before any public release.
 | HTTPX | BSD-3-Clause |
 | NumPy | BSD-3-Clause |
 | pypdf | BSD-3-Clause |
+| pypdfium2 / PDFium | Apache-2.0 / BSD-3-Clause |
+| Pillow | MIT-CMU |
+| huggingface_hub | Apache-2.0 |
 | pytest (dev only) | MIT |
 | PyInstaller (build only) | GPL-2.0-with-exception |
 
 PyInstaller's exception permits bundling proprietary or differently licensed applications; it does
 not affect AIO Local's AGPL licensing.
+
+## Models and weights
+
+Model weights are **not** part of the source tree, the Windows bundle or any release archive. The
+app only downloads a model when the user asks it to, into the user's own data folder. The
+CreativeML OpenRAIL-M use restrictions on Stable Diffusion 1.5 and DreamShaper 8 pass through to
+anyone who uses those weights; read the model card before generating or publishing an image.
+
+## Names and affiliation
+
+AIO Local is an independent project. It is not affiliated with, sponsored by, or endorsed by
+Intel, IBM, OpenDataLab, the RAPTOR authors, OpenCode, the REA authors, GIMP, PhotoGIMP or any
+model publisher. Product names are used only to describe interoperability and to credit the
+original work.
 
 ## Bundled UI assets
 
@@ -61,6 +81,7 @@ this repository.
 
 ## AGPL note
 
-AIO Local communicates with OVMS, OpenCode, REA, Docling and GIMP over loopback HTTP, stdio or
-Win32 window handles. They remain separate works. If you modify AIO Local and distribute it, the
-AGPL requires you to offer the corresponding source under the same licence.
+AIO Local communicates with OVMS, OpenCode, REA, Docling, MinerU and GIMP over loopback HTTP,
+stdio or Win32 window handles. They remain separate works. If you modify AIO Local and distribute
+it, the AGPL requires you to offer the corresponding source under the same licence. The README
+links the exact source tag for every binary release.

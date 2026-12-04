@@ -1,8 +1,6 @@
-<p align="center">
-  <img src="docs/assets/logo.svg" width="112" height="112" alt="AIO Local icon">
-</p>
-
-<h1 align="center">AIO Local</h1>
+<h1 align="center">
+  <img src="docs/assets/logo.png" width="260" alt="AIO Local">
+</h1>
 
 <p align="center">
   <strong>A local, memory-first AI workspace for Intel laptops.</strong><br>

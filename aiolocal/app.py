@@ -394,6 +394,9 @@ def create_app(
 
     @app.get("/favicon.ico")
     async def favicon():
+        icon = root / "logo.png"
+        if icon.exists():
+            return FileResponse(icon, media_type="image/png")
         icon = root / "favicon.svg"
         if icon.exists():
             return FileResponse(icon, media_type="image/svg+xml")
